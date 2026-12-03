@@ -15,38 +15,44 @@ let _redisUrl = "redis://cache:\(_cache.config.port)"
 let _env = "development"
 let _appPort = 8080
 let _workerPort = 8080
-let _routesFile = "routes-\(_env).conf"
+let _routes = "./shared/routes-\(_env).conf:/app/routes.conf:ro"
 
 gantry.#Setup & {
 	name: "demo"
 	input: {
-		db:    _db
+		// Database files persist in a named volume across down and up.
+		db: _db & {volumes: ["pgdata:/var/lib/postgresql/data"]}
 		cache: _cache
 
-		// Web app — rendered config + shared routes mounted
+		// Web app — its rendered config and the shared routes mounted
 		app: webapp.#WebApp & {
 			config: {
+				service:      "app"
 				env:          _env
 				database_url: _dbUrl
 				redis_url:    _redisUrl
+				mounts: [_routes]
 			}
-			volumes: ["./shared/\(_routesFile):/app/routes.conf:ro"]
 			start_after: ["db.ready", "cache.ready"]
 			probes: http: depends_on: ["db.ready", "cache.ready"]
 		}
 
-		// Worker — same template, shared routes mounted
+		// Worker — same template with its own rendered config
 		worker: webapp.#WebApp & {
 			config: {
+				service:      "worker"
 				database_url: _dbUrl
 				redis_url:    _redisUrl
+				mounts: [_routes]
 			}
 			command: ["/entrypoint.sh"]
 			env: MODE: "worker"
-			volumes: ["./shared/\(_routesFile):/app/routes.conf:ro"]
 			start_after: ["db.ready", "cache.ready"]
+			// An event, not readiness: worker.ready leaves it out and only
+			// the queue target checks it.
 			probes: queue: {
 				probe: {type: "log", success: "consuming from queue"}
+				readiness: false
 				depends_on: ["cache.ready"]
 			}
 		}
@@ -58,7 +64,13 @@ gantry.#Setup & {
 			probes:     ["app.ready", "worker.ready"]
 			depends_on: ["infra"]
 		}
+		queue: {
+			probes:     ["worker.queue"]
+			depends_on: ["integration"]
+		}
 	}
+
+	volumes: pgdata: {}
 
 	// Shared file — references values from multiple services
 	files: [{
@@ -67,7 +79,7 @@ gantry.#Setup & {
 		template: true
 		context: {
 			env:         _env
-			api_port:    _appPort
+			app_port:    _appPort
 			worker_port: _workerPort
 		}
 	}]
@@ -75,7 +87,6 @@ gantry.#Setup & {
 	defaults: {
 		tcp_probe_timeout:  "10s"
 		log_probe_timeout:  "15s"
-		restart_on_fail:    true
 		probe_backoff: {
 			initial:    "100ms"
 			max:        "3s"

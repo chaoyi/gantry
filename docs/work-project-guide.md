@@ -5,10 +5,10 @@ A guide for setting up an AI-driven development loop in a monorepo: from source 
 ## Overview
 
 ```
-source code → build → docker image → gantry converge → green/red → fix → repeat
+edit → rebuild changed services → converge readiness → run test under watch → inspect result
 ```
 
-Gantry is the test oracle — it tells AI (and humans) whether changes work. Everything else is infrastructure to make this loop fast and reliable.
+Converge checks whether the target is ready to test. The test command checks application behavior, and Gantry records an observed service failure even if the service recovers before the test ends.
 
 ## Workspace Layout
 
@@ -102,9 +102,9 @@ echo "Built $SERVICE:$SHA"
 Minimal — just packages a built binary:
 
 ```dockerfile
+FROM alpine:3.20
 ARG COMMIT_SHA=unknown
 LABEL org.opencontainers.image.revision=$COMMIT_SHA
-FROM alpine:3.20
 COPY bin/api /api
 ENTRYPOINT ["/api"]
 ```
@@ -163,6 +163,7 @@ let _db = postgres.#Postgres & {config: password: "devpass"}
 let _dbUrl = "postgres://db:\(_db.config.port)/app"
 
 gantry.#Setup & {
+    name: "integration"
     input: {
         db: _db
         api: api.#API & {
@@ -173,6 +174,13 @@ gantry.#Setup & {
         worker: worker.#Worker & {
             config: db_url: _dbUrl
             start_after: ["db.ready", "api.ready"]
+            probes: {
+                ready: probe: {type: "tcp", port: 8081}
+                job: {
+                    readiness: false
+                    probe: {type: "log", success: "^job completed ", failure: "^job failed "}
+                }
+            }
         }
     }
     targets: {
@@ -181,9 +189,12 @@ gantry.#Setup & {
             probes: ["api.ready", "worker.ready"]
             depends_on: ["infra"]
         }
+        "worker-job": {
+            probes: ["worker.job"]
+            depends_on: ["backend"]
+        }
     }
     defaults: {
-        restart_on_fail: true
         tcp_probe_timeout: "10s"
         log_probe_timeout: "15s"
     }
@@ -204,13 +215,30 @@ AI creates throwaway setups for specific scenarios by copying and adapting.
 
 ### The core loop
 
+Work from the monorepo root with the integration setup generated and Gantry running. Set `GANTRY_TEST` to `scripts/gantry-test` in the Gantry checkout. For a worker change, rebuild its image with the project build script and recreate only that container. The example build script tags the result as `worker:latest`, which must match the image in the setup.
+
+```bash
+set -euo pipefail
+export COMPOSE_FILE="$PWD/gantry/output/integration/docker-compose.yml"
+export GANTRY_URL=http://localhost:9090
+docker/build.sh worker
+docker compose up --no-start --no-deps worker
+curl -fsS -X POST "$GANTRY_URL/api/converge/target/backend?timeout=60" \
+  | jq -er 'if .result == "ok" then .result else error(tojson) end'
+"$GANTRY_TEST" backend --timeout 90 -- python3 tests/smoke.py
 ```
-edit source → git commit → docker/build.sh <service> →
-  POST /api/restart/service/<service> →
-  POST /api/converge/target/<target> →
-    green → persist results → done
-    red → read GET /api/graph → understand error → fix → repeat
+
+The runner checks the target's required containers and health probes, then starts the command. It follows configured log failures, samples required processes and TCP ports once per second, and checks again at finish. Keep assertions about HTTP responses, database writes or returned values in the test command.
+
+For a job submitted asynchronously, converge `backend` as above and watch `worker-job`. The setup's `worker.ready` checks the listener. Marking `worker.job` with `readiness: false` lets the service report ready before the first job. The `worker-job` target selects the marker explicitly. This example assumes the worker writes `job completed [job=ID]` or `job failed [job=ID] ...` to its container log.
+
+```bash
+job_id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+"$GANTRY_TEST" worker-job --timeout 90 --expect worker.job --contains "[job=$job_id]" \
+  -- ./tests/submit-job "$job_id"
 ```
+
+The submitter runs after the watch arms. An earlier completion and another job's marker cannot satisfy this request. If the matching event arrives first, observation continues until the test command exits. If the submitter exits first, the runner waits for the event within the same deadline. The runner writes a single JSON verdict to stdout and the command's output to stderr.
 
 ### Discovering what to do
 
@@ -223,12 +251,10 @@ AI reads in order:
 
 ### Debugging failures
 
-When converge returns red:
-1. Read `GET /api/graph` — which probes are red, what errors
-2. Check container logs — `docker compose logs <service>`
-3. Check observability — Grafana dashboards, Prometheus metrics
-4. Read the probe error — `failure pattern matched` means the service logged an error; `tcp timed out` means the service isn't listening
-5. Fix code, rebuild, restart, converge again
+1. If Converge returns `failed`, inspect its `error`, `actions.start_errors` and per-probe results. Use `GET /api/service/<name>` for current details.
+2. For a failed watch, save the runner's JSON verdict alongside the test output. Inspect `service`, `probe`, `error` and `line` when present. The graph shows the most recent global observation, which can differ from the failure that this test captured.
+3. For `command failed`, use `command_exit` and the command's stderr. For `timeout`, check whether the command finished and whether the worker emitted the matching marker in time. Compare the exact text from `docker compose logs --no-color --no-log-prefix worker` with the configured regex and the job's literal identifier.
+4. Fix the affected service or the failing assertion and repeat the core loop. A fresh run supplies its own evidence.
 
 ### Making gantry emit markers
 
@@ -269,7 +295,7 @@ targets: {
 
 - **Gantry UI**: http://localhost:9090 — live dependency graph, event stream
 - **Grafana**: http://localhost:3000 — dashboards (admin/admin)
-- **Prometheus**: http://localhost:9090 — metrics targets
+- **Prometheus**: http://localhost:9091 — metrics targets. Gantry holds host port 9090, so publish Prometheus's port 9090 on another host port, e.g. `ports: ["9091:9090"]`. Grafana still reaches it as `prometheus:9090` on the Compose network.
 
 ### For AI
 
@@ -277,17 +303,17 @@ In CLAUDE.md: "When a service is red but the probe error isn't clear, check Graf
 
 ## External Tools
 
-Tools from other repos run after converge on the compose network:
+Tools from other repos run after converge on the compose network. `gantry-cue` writes the integration setup to `gantry/output/integration/`, so Compose names the project `integration` and its network `integration_default`:
 
 ```bash
 # Sync test data
-docker run --rm --network demo_default data-loader sync --tables users,orders
+docker run --rm --network integration_default data-loader sync --tables users,orders
 
 # Run API smoke tests
-docker run --rm --network demo_default api-smoketest
+docker run --rm --network integration_default api-smoketest
 
 # Run database migrations
-docker run --rm --network demo_default db-migrator migrate
+docker run --rm --network integration_default db-migrator migrate
 ```
 
 Each tool's repo has its own `CLAUDE.md` with usage instructions. The workspace `CLAUDE.md` lists them with short descriptions.
@@ -391,7 +417,7 @@ Anyone reproduces:
 ```bash
 git checkout golden-2026-03-23
 docker/build.sh all
-cd gantry/setups/integration && just up
+cd gantry && just up integration   # the setup name is the recipe's argument
 # Open http://localhost:9090
 ```
 
@@ -399,21 +425,12 @@ cd gantry/setups/integration && just up
 
 For team members without local setup:
 1. Run golden setup on a shared VM
-2. Expose ports via tunnel: gantry UI (:9090), Grafana (:3000), the services themselves
+2. Expose ports via an SSH tunnel: gantry UI (:9090, published on the VM's loopback only), Grafana (:3000), the services themselves
 3. Share the URL — team sees live dependency graph, can run operations
 
 ### Code review integration
 
-Before merging a PR:
-```bash
-git checkout feature-branch
-docker/build.sh api
-just -f gantry/justfile up integration
-# If green: ready to merge
-# If red: push results to PR comment
-```
-
-AI does this automatically. The results link in the PR shows exactly what was tested.
+Before merging a PR, apply the core loop to its changed services and run `"$GANTRY_TEST" backend -- python3 tests/regression.py`. Keep the tested commit, watch verdict and command output with the review results.
 
 ## Image → Source Traceability
 
@@ -440,10 +457,10 @@ When a bug is reported:
 1. AI reads bug description
 2. AI checks QA.md — has this been seen before?
 3. AI creates an isolated setup for the affected service
-4. AI reproduces the bug (converge → red, matching the reported error)
+4. AI reproduces the bug with the readiness check or a watched test that exercises the reported behavior
 5. AI fixes the code
-6. AI rebuilds and converges → green
-7. AI runs the full integration setup to check for regressions
+6. AI rebuilds the changed services, recreates them, converges readiness and reruns the reproducer under watch
+7. AI runs the integration regression command under its target watch
 8. AI persists results and updates QA.md
 9. AI creates PR with the fix + test results
 
@@ -454,9 +471,9 @@ When building a new feature:
 1. AI reads the feature spec
 2. AI creates a new setup with the services involved
 3. AI modifies service code
-4. Build → converge → iterate until green
-5. AI adds a test script that validates the feature behavior (not just health)
-6. AI runs integration setup — full regression
+4. AI builds and recreates the changed services and converges the readiness target
+5. AI runs a watched test script with assertions about the feature behavior
+6. AI runs the integration regression command under watch
 7. AI persists results, updates QA.md, creates PR
 
 ## Evolving the System
@@ -490,25 +507,25 @@ Each setup is a CUE file. Cheap to create, easy to share.
 
 ### From test loop to CI/CD
 
-The same gantry setup that AI uses locally can run in CI:
+CI can use the same setup and runner. This example job changes the API and has the other service images available. Set `GANTRY_TEST` to the checked-out runner in the job environment.
 
 ```yaml
 # .gitlab-ci.yml
 integration-test:
   script:
-    - docker/build.sh all
-    - cd gantry/setups/integration
-    - gantry-cue .
-    - cd output && docker compose up --no-start && docker compose start gantry
-    - curl -X POST localhost:9090/api/converge/target/backend?timeout=120
-    - python3 tests/regression.py
+    - docker/build.sh api
+    - (cd gantry && gantry-cue setups/integration)
+    - export COMPOSE_FILE="$PWD/gantry/output/integration/docker-compose.yml"
+    - docker compose up --no-start && docker compose start gantry
+    - curl -fsS --retry 5 --retry-connrefused http://localhost:9090/api >/dev/null
+    - curl -fsS -X POST 'http://localhost:9090/api/converge/target/backend?timeout=120' | jq -er 'if .result == "ok" then .result else error(tojson) end'
+    - >
+      "$GANTRY_TEST" backend --timeout 120 -- python3 tests/regression.py
 ```
-
-Same converge, same probes, same pass/fail criteria. Local and CI are identical.
 
 ## CLAUDE.md Template
 
-```markdown
+````markdown
 # CLAUDE.md
 
 ## Project
@@ -525,16 +542,19 @@ Monorepo with N services. Uses gantry for service orchestration and testing.
 1. Edit source code
 2. `git commit -m "description"`
 3. `docker/build.sh <service>`
+4. Recreate that service with `docker compose up --no-start --no-deps <service>` using the setup's Compose file.
 
 ## Test
 ```bash
-POST http://localhost:9090/api/converge/target/<target>
+curl -fsS -X POST 'http://localhost:9090/api/converge/target/backend?timeout=60' \
+  | jq -er 'if .result == "ok" then .result else error(tojson) end' &&
+  "$GANTRY_TEST" backend -- python3 tests/smoke.py
 ```
 - API docs: `GET http://localhost:9090/api`
 - Live UI: http://localhost:9090
 
 ## Debug
-- Read probe errors: `GET /api/graph`
+- Read the command's stderr and the watch's JSON verdict. Use `GET /api/graph` for current state.
 - Container logs: `docker compose logs <service>`
 - Grafana: http://localhost:3000
 - Check QA.md for known issues before investigating
@@ -544,7 +564,7 @@ POST http://localhost:9090/api/converge/target/<target>
 2. `python3 persist.py "description"`
 
 ## Tools
-- data-loader: `docker run --rm --network demo_default data-loader sync`
-- api-smoketest: `docker run --rm --network demo_default api-smoketest`
+- data-loader: `docker run --rm --network integration_default data-loader sync`
+- api-smoketest: `docker run --rm --network integration_default api-smoketest`
 See each tool's CLAUDE.md for details.
-```
+````

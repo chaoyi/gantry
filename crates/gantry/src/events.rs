@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 use chrono::Utc;
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -425,12 +428,19 @@ impl Event {
                 target,
                 state,
                 duration_ms,
+                reason_override,
+                extra_reasons,
                 ..
             } => serde_json::json!({
                 "target": target,
                 "state": state.as_str(),
                 "duration_ms": duration_ms,
-                "reason": state.first_red_probe().map(|p| p.to_string()),
+                // The same readable cause as the snapshot and /api/target.
+                "reason": if extra_reasons.is_empty() {
+                    reason_override.clone()
+                } else {
+                    Some(extra_reasons.join(", "))
+                },
             }),
             Self::OpStart {
                 op,
@@ -469,14 +479,48 @@ impl Event {
 
 // ── EventBus ──────────────────────────────────────────────────────────
 
+/// How many recent events a reconnecting client receives with its snapshot.
+pub const HISTORY_LEN: usize = 500;
+
 pub struct EventBus {
-    pub tx: broadcast::Sender<Event>,
+    tx: broadcast::Sender<Event>,
+    /// Emitting and subscribing both hold this lock, so a replay and its
+    /// live stream neither overlap nor leave a gap.
+    log: Mutex<Log>,
+}
+
+struct Log {
+    /// The most recent events as clients see them.
+    history: VecDeque<WsEvent>,
+    /// The operation whose `op_start` has been emitted and whose
+    /// `op_complete` has not.
+    current_op: Option<CurrentOp>,
+}
+
+/// A running operation as `<op> <name>` and its start in Unix milliseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurrentOp {
+    pub label: String,
+    pub since: i64,
+}
+
+/// What a new client starts from: the retained events and the operation
+/// running at the end of them.
+pub struct Replay {
+    pub events: Vec<WsEvent>,
+    pub current_op: Option<CurrentOp>,
 }
 
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
+        Self {
+            tx,
+            log: Mutex::new(Log {
+                history: VecDeque::with_capacity(HISTORY_LEN),
+                current_op: None,
+            }),
+        }
     }
 
     pub fn emit(&self, event: Event) {
@@ -498,12 +542,40 @@ impl EventBus {
             "debug" => tracing::debug!("{log_line}"),
             _ => tracing::info!("{log_line}"),
         }
-        // Broadcast to WebSocket subscribers
+        let mut log = self.log.lock().unwrap();
+        match &event {
+            Event::OpStart {
+                op,
+                target_or_service,
+                ts,
+            } => {
+                log.current_op = Some(CurrentOp {
+                    label: format!("{op} {target_or_service}"),
+                    since: *ts,
+                })
+            }
+            Event::OpComplete { .. } => log.current_op = None,
+            _ => {}
+        }
+        if log.history.len() == HISTORY_LEN {
+            log.history.pop_front();
+        }
+        log.history.push_back(ws);
         let _ = self.tx.send(event);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
+    }
+
+    /// The retained history and a receiver for every event after it.
+    pub fn subscribe_with_history(&self) -> (Replay, broadcast::Receiver<Event>) {
+        let log = self.log.lock().unwrap();
+        let replay = Replay {
+            events: log.history.iter().cloned().collect(),
+            current_op: log.current_op.clone(),
+        };
+        (replay, self.tx.subscribe())
     }
 }
 
@@ -714,6 +786,10 @@ mod tests {
             ws.detail,
             vec!["service db stopped", "service cache stopped"]
         );
+        assert_eq!(
+            ws.data["reason"],
+            "service db stopped, service cache stopped"
+        );
     }
 
     #[test]
@@ -767,6 +843,53 @@ mod tests {
             "red",
         );
         assert_eq!(e.to_ws_event().detail, vec!["db.port"]);
+    }
+
+    #[test]
+    fn history_keeps_the_most_recent_events() {
+        let bus = EventBus::new(16);
+        for i in 0..HISTORY_LEN + 3 {
+            bus.emit(Event::message(&i.to_string()));
+        }
+        let (replay, _) = bus.subscribe_with_history();
+        let history = replay.events;
+        assert_eq!(history.len(), HISTORY_LEN);
+        assert_eq!(history[0].summary, "3");
+        assert_eq!(
+            history.last().unwrap().summary,
+            (HISTORY_LEN + 2).to_string()
+        );
+    }
+
+    #[test]
+    fn history_and_live_stream_meet_without_overlap() {
+        let bus = EventBus::new(16);
+        bus.emit(Event::message("before"));
+        let (replay, mut rx) = bus.subscribe_with_history();
+        bus.emit(Event::message("after"));
+        let summaries: Vec<_> = replay.events.iter().map(|e| e.summary.as_str()).collect();
+        assert_eq!(summaries, ["before"]);
+        assert_eq!(rx.try_recv().unwrap().to_ws_event().summary, "after");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn replay_names_the_operation_running_at_its_end() {
+        let bus = EventBus::new(16);
+        assert_eq!(bus.subscribe_with_history().0.current_op, None);
+        let start = Event::op_start("converge", "app");
+        let Event::OpStart { ts, .. } = start else {
+            unreachable!()
+        };
+        bus.emit(start);
+        bus.emit(Event::message("working"));
+        let running = CurrentOp {
+            label: "converge app".into(),
+            since: ts,
+        };
+        assert_eq!(bus.subscribe_with_history().0.current_op, Some(running));
+        bus.emit(Event::op_complete("converge", "app", "ok", 5));
+        assert_eq!(bus.subscribe_with_history().0.current_op, None);
     }
 
     #[test]

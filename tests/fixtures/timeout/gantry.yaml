@@ -1,4 +1,4 @@
-# Timeout test fixture: one service with 10s boot delay
+# Slow startup and a worker with a startup-only gate.
 services:
   slow-boot:
     container: timeout-slow-boot
@@ -9,9 +9,33 @@ services:
         probe: { type: tcp, host: slow-boot, port: 8080, timeout: 15s }
         depends_on: [slow-boot.ready]
 
+  gate:
+    container: timeout-gate
+    probes:
+      ready:
+        probe: { type: tcp, port: 8080, timeout: 8s }
+      metrics:
+        probe: { type: log, success: 'metrics initialized', timeout: 12s }
+  worker:
+    container: timeout-worker
+    start_after: [gate.ready]
+    probes:
+      ready:
+        probe: { type: log, success: 'slow-boot: ready', failure: 'worker unavailable', timeout: 4s }
+      job:
+        readiness: false
+        probe: { type: log, success: '^job completed ', failure: '^job failed ' }
+      upstream:
+        probe: { type: meta }
+        depends_on: [slow-boot.ready]
+
 targets:
   all:
     probes: [slow-boot.ready]
+  worker:
+    probes: [worker.ready]
+  worker-job:
+    probes: [worker.ready, worker.job]
 
 defaults:
   tcp_probe_timeout: 15s

@@ -7,4 +7,6 @@ pub mod graph;
 pub mod model;
 pub mod ops;
 pub mod probe;
+#[cfg(test)]
+pub mod testing;
 pub mod watcher;

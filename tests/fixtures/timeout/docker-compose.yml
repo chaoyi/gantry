@@ -1,10 +1,15 @@
-# Timeout test: one slow-booting service
+# Slow startup and a worker with a startup-only gate. The three services run
+# the slow-boot entrypoint with different boot delays.
 services:
   gantry:
-    image: ghcr.io/chaoyi/gantry:latest
+    # A build of this checkout. Naming it after the published image would
+    # replace the local copy of that image.
+    image: gantry:dev
     build:
       context: ../../..
       dockerfile: Dockerfile
+      args:
+        PROFILE: dev
     container_name: timeout-gantry
     environment:
       RUST_LOG: gantry=debug
@@ -12,10 +17,23 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./gantry.yaml:/etc/gantry/config.yaml:ro
     ports:
-      - "9092:9090"
+      - "127.0.0.1:9092:9090"
 
   slow-boot:
-    build: ./slow-boot
+    image: timeout-slow-boot
+    build: { context: ./slow-boot, dockerfile: ../../service.Dockerfile }
     container_name: timeout-slow-boot
     environment:
       BOOT_DELAY: "10"
+
+  gate:
+    image: timeout-slow-boot
+    container_name: timeout-gate
+    environment:
+      BOOT_DELAY: "2"
+
+  worker:
+    image: timeout-slow-boot
+    container_name: timeout-worker
+    environment:
+      BOOT_DELAY: "2"

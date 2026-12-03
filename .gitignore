@@ -3,3 +3,5 @@
 **/output/
 **/cue.mod/pkg/
 *.pyc
+/spec/states/
+**/elk.bundled.js.part

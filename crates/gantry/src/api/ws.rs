@@ -4,8 +4,11 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures::{SinkExt, StreamExt};
+use tokio::sync::broadcast::{self, error::RecvError};
 
+use super::view::View;
 use crate::api::AppState;
+use crate::events::Event;
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -16,45 +19,46 @@ pub async fn ws_handler(
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut event_rx = state.events.subscribe();
-
-    // Send initial snapshot (same data as GET /graph, map format for UI)
-    let snapshot = super::state::build_ws_snapshot(&state).await;
-    if let Ok(json) = serde_json::to_string(&snapshot) {
-        let _ = sender.send(Message::Text(json.into())).await;
+    let (snapshot, mut events) = subscribe(&state).await;
+    if sender.send(Message::Text(snapshot.into())).await.is_err() {
+        return;
     }
 
-    // Forward events
-    let state_ref = state.clone();
-    let send_task = tokio::spawn(async move {
-        loop {
-            match event_rx.recv().await {
-                Ok(event) => {
-                    let ws_event = event.to_ws_event();
-                    if let Ok(json) = serde_json::to_string(&ws_event)
-                        && sender.send(Message::Text(json.into())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("ws: skipped {n} events, resending snapshot");
-                    let snapshot = super::state::build_ws_snapshot(&state_ref).await;
-                    if let Ok(json) = serde_json::to_string(&snapshot)
-                        && sender.send(Message::Text(json.into())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
+    loop {
+        let event = tokio::select! {
+            received = receiver.next() => match received {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => continue,
+            },
+            event = events.recv() => event,
+        };
+        let payload = match event {
+            Ok(event) => match serde_json::to_string(&event.to_ws_event()) {
+                Ok(message) => message,
+                Err(_) => continue,
+            },
+            // A client that fell behind starts over from a fresh snapshot.
+            Err(RecvError::Lagged(_)) => {
+                let (snapshot, resubscribed) = subscribe(&state).await;
+                events = resubscribed;
+                snapshot
             }
+            Err(RecvError::Closed) => break,
+        };
+        if sender.send(Message::Text(payload.into())).await.is_err() {
+            break;
         }
-    });
-
-    let recv_task = tokio::spawn(async move { while let Some(Ok(_)) = receiver.next().await {} });
-
-    tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
     }
+}
+
+/// The snapshot a client starts from and the live events that follow it.
+/// The snapshot's `events` and the receiver meet without overlap or gap.
+/// The state is read after subscribing, so a change racing the snapshot
+/// arrives again as an event rather than being lost.
+pub(super) async fn subscribe(state: &AppState) -> (String, broadcast::Receiver<Event>) {
+    let (replay, events) = state.events.subscribe_with_history();
+    let view = View::read(state).await;
+    let snapshot =
+        serde_json::to_string(&view.snapshot(replay)).expect("the snapshot is plain data");
+    (snapshot, events)
 }

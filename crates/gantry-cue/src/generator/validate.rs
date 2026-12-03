@@ -1,324 +1,182 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
-use crate::error::{GantryError, Result};
+use crate::error::{Error, Result};
 
-use super::schema::{ImageDef, SetupJson};
+use super::compose::SUPERVISOR;
+use super::files;
+use super::schema::{FileDef, ImageDef, SetupJson};
 
-/// Validate that all source files referenced in the setup exist on disk.
-/// Collects all errors and reports them together.
+/// Setup and service names become Compose project and service names and
+/// output directories.
+pub const NAME_PATTERN: &str = "^[a-z0-9][a-z0-9_-]*$";
+
+pub fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let inner = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    chars.next().is_some_and(inner) && chars.all(|c| inner(c) || c == '_' || c == '-')
+}
+
+/// A non-empty relative path with no `..`: joined to a directory, it stays
+/// inside it.
+pub fn is_inner_path(path: &str) -> bool {
+    let mut named = false;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(_) => named = true,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    named
+}
+
+/// Check names, destinations and source files before anything is written.
+/// Collects all errors and reports them together. Probes, references and
+/// defaults are left to the runtime's own checks on the generated YAML.
 pub fn validate(setup: &SetupJson, base_dir: &Path) -> Result<()> {
     let mut errors = Vec::new();
 
+    if !is_name(&setup.name) {
+        errors.push(format!(
+            "setup name {:?} must match {NAME_PATTERN}",
+            setup.name
+        ));
+    }
+
     for (svc_name, svc) in &setup.services {
-        // Check Dockerfile for build images
-        if let ImageDef::Build { ref build } = svc.image {
+        let owner = format!("service {svc_name:?}");
+        if svc_name == SUPERVISOR {
+            errors.push(format!(
+                "{owner}: the name is reserved for the gantry supervisor"
+            ));
+        } else if !is_name(svc_name) {
+            errors.push(format!("{owner}: name must match {NAME_PATTERN}"));
+        }
+
+        if let ImageDef::Build { build } = &svc.image {
             let dockerfile = base_dir.join(&build.context).join(&build.dockerfile);
-            if !dockerfile.is_file() {
+            if !is_inner_path(&build.dockerfile) {
                 errors.push(format!(
-                    "service '{svc_name}': Dockerfile not found: {}",
+                    "{owner}: dockerfile {:?} must be a relative path inside the build context",
+                    build.dockerfile
+                ));
+            } else if !dockerfile.is_file() {
+                errors.push(format!(
+                    "{owner}: Dockerfile not found: {}",
                     dockerfile.display()
                 ));
             }
         }
 
-        // Check file sources
-        for file in &svc.files {
-            let src_path = base_dir.join(&file.src);
-            if file.src.ends_with('/') {
-                if !src_path.is_dir() {
-                    errors.push(format!(
-                        "service '{svc_name}': directory not found: {}",
-                        src_path.display()
-                    ));
-                }
-            } else {
-                if !src_path.is_file() {
-                    errors.push(format!(
-                        "service '{svc_name}': file not found: {}",
-                        src_path.display()
-                    ));
-                }
-                if file.template && src_path.is_dir() {
-                    errors.push(format!(
-                        "service '{svc_name}': template source must be a file, not directory: {}",
-                        src_path.display()
-                    ));
-                }
-            }
-        }
+        check_files(&owner, &svc.files, base_dir, &mut errors);
     }
+    check_files("shared files", &setup.files, base_dir, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(GantryError::Validation(errors.join("\n")))
+        Err(Error::Validation(errors.join("\n")))
+    }
+}
+
+fn check_files(owner: &str, files: &[FileDef], base_dir: &Path, errors: &mut Vec<String>) {
+    for file in files {
+        if let Err(e) = files::dst_path(file) {
+            errors.push(format!("{owner}: {e}"));
+        }
+        let src = base_dir.join(&file.src);
+        let problem = if file.template {
+            if src.is_dir() {
+                Some("template source is a directory, not a file")
+            } else {
+                (!src.is_file()).then_some("template file not found")
+            }
+        } else if file.src.ends_with('/') {
+            (!src.is_dir()).then_some("directory not found")
+        } else {
+            (!src.is_file()).then_some("file not found")
+        };
+        if let Some(problem) = problem {
+            errors.push(format!("{owner}: {problem}: {}", src.display()));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generator::schema::*;
-    use indexmap::IndexMap;
-    use std::fs;
+    use crate::generator::fixture;
 
-    fn minimal_setup() -> SetupJson {
-        SetupJson {
-            name: "test".into(),
-            services: IndexMap::new(),
-            targets: IndexMap::new(),
-            defaults: None,
-            files: vec![],
-            volumes: IndexMap::new(),
+    fn check(input: serde_json::Value, base: &Path) -> Result<()> {
+        validate(&serde_json::from_value(input).unwrap(), base)
+    }
+
+    #[test]
+    fn accepts_the_fixture_with_its_sources() {
+        let base = fixture::sources();
+        check(fixture::json(), base.path()).unwrap();
+        check(
+            serde_json::json!({"name": "t", "services": {}}),
+            base.path(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn name_and_path_rules() {
+        for name in ["demo", "db", "web-app", "a_1", "9"] {
+            assert!(is_name(name), "{name}");
+        }
+        for name in ["", "..", ".", "a/b", "Web", "-a", "_a", "a.b", "a b"] {
+            assert!(!is_name(name), "{name}");
+        }
+        for path in ["a", "a/b.toml", "./a", "dir/", ".hidden"] {
+            assert!(is_inner_path(path), "{path}");
+        }
+        for path in ["", ".", "./", "..", "../a", "a/../b", "a/..", "/etc/passwd"] {
+            assert!(!is_inner_path(path), "{path}");
         }
     }
 
     #[test]
-    fn validate_empty_setup() {
-        let tmp = std::env::temp_dir().join("gantry_test_validate_empty");
-        let _ = fs::create_dir_all(&tmp);
-        assert!(validate(&minimal_setup(), &tmp).is_ok());
-        let _ = fs::remove_dir_all(&tmp);
+    fn reserved_gantry_service_rejected() {
+        let base = fixture::sources();
+        let mut input = fixture::json();
+        input["services"]["gantry"] = input["services"]["db"].clone();
+        let error = check(input, base.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("service \"gantry\": the name is reserved"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn validate_missing_dockerfile() {
-        let tmp = std::env::temp_dir().join("gantry_test_validate_dockerfile");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let mut services = IndexMap::new();
-        services.insert(
-            "app".into(),
-            ServiceDef {
-                container_name: "test-app".into(),
-                config: None,
-                image: ImageDef::Build {
-                    build: BuildDef {
-                        context: ".".into(),
-                        dockerfile: "Dockerfile".into(),
-                    },
-                },
-                env: IndexMap::new(),
-                ports: vec![],
-                volumes: vec![],
-                command: None,
-                entrypoint: None,
-                user: None,
-                working_dir: None,
-                hostname: None,
-                cap_add: vec![],
-                cap_drop: vec![],
-                privileged: None,
-                labels: IndexMap::new(),
-                extra_hosts: vec![],
-                init: None,
-                stop_grace_period: None,
-                files: vec![],
-                start_after: vec![],
-                restart_on_fail: None,
-                probes: IndexMap::new(),
-            },
-        );
-        let setup = SetupJson {
-            name: "test".into(),
-            services,
-            targets: IndexMap::new(),
-            defaults: None,
-            files: vec![],
-            volumes: IndexMap::new(),
-        };
-
-        let err = validate(&setup, &tmp).unwrap_err();
-        assert!(err.to_string().contains("Dockerfile not found"), "{err}");
-        let _ = fs::remove_dir_all(&tmp);
+    fn template_directory_rejected_by_validation() {
+        let base = fixture::sources();
+        fixture::write(base.path(), "conf/a.toml", "");
+        let mut input = fixture::json();
+        input["services"]["app"]["files"] =
+            serde_json::json!([{"src": "conf/", "dst": "c/", "template": true}]);
+        let error = check(input, base.path()).unwrap_err().to_string();
+        assert!(error.contains("template source is a directory"), "{error}");
     }
 
     #[test]
-    fn validate_missing_file_source() {
-        let tmp = std::env::temp_dir().join("gantry_test_validate_filesrc");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let mut services = IndexMap::new();
-        services.insert(
-            "app".into(),
-            ServiceDef {
-                container_name: "test-app".into(),
-                config: None,
-                image: ImageDef::Prebuilt("nginx".into()),
-                env: IndexMap::new(),
-                ports: vec![],
-                volumes: vec![],
-                command: None,
-                entrypoint: None,
-                user: None,
-                working_dir: None,
-                hostname: None,
-                cap_add: vec![],
-                cap_drop: vec![],
-                privileged: None,
-                labels: IndexMap::new(),
-                extra_hosts: vec![],
-                init: None,
-                stop_grace_period: None,
-                files: vec![FileDef {
-                    src: "nonexistent.toml".into(),
-                    dst: "config.toml".into(),
-                    template: false,
-                    context: None,
-                }],
-                start_after: vec![],
-                restart_on_fail: None,
-                probes: IndexMap::new(),
-            },
+    fn collects_every_missing_source() {
+        let base = tempfile::tempdir().unwrap();
+        let mut input = fixture::json();
+        input["services"]["app"]["files"] = serde_json::json!([
+            {"src": "missing1.txt", "dst": "a.txt"},
+            {"src": "missing/", "dst": "b/"}
+        ]);
+        let error = check(input, base.path()).unwrap_err().to_string();
+        assert!(error.contains("Dockerfile not found"), "{error}");
+        assert!(error.contains("file not found"), "{error}");
+        assert!(error.contains("directory not found"), "{error}");
+        assert!(
+            error.contains("shared files: template file not found"),
+            "{error}"
         );
-        let setup = SetupJson {
-            name: "test".into(),
-            services,
-            targets: IndexMap::new(),
-            defaults: None,
-            files: vec![],
-            volumes: IndexMap::new(),
-        };
-
-        let err = validate(&setup, &tmp).unwrap_err();
-        assert!(err.to_string().contains("file not found"), "{err}");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn validate_collects_multiple_errors() {
-        let tmp = std::env::temp_dir().join("gantry_test_validate_multi");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let mut services = IndexMap::new();
-        services.insert(
-            "app".into(),
-            ServiceDef {
-                container_name: "test-app".into(),
-                config: None,
-                image: ImageDef::Build {
-                    build: BuildDef {
-                        context: ".".into(),
-                        dockerfile: "Dockerfile".into(),
-                    },
-                },
-                env: IndexMap::new(),
-                ports: vec![],
-                volumes: vec![],
-                command: None,
-                entrypoint: None,
-                user: None,
-                working_dir: None,
-                hostname: None,
-                cap_add: vec![],
-                cap_drop: vec![],
-                privileged: None,
-                labels: IndexMap::new(),
-                extra_hosts: vec![],
-                init: None,
-                stop_grace_period: None,
-                files: vec![
-                    FileDef {
-                        src: "missing1.txt".into(),
-                        dst: "a.txt".into(),
-                        template: false,
-                        context: None,
-                    },
-                    FileDef {
-                        src: "missing2.txt".into(),
-                        dst: "b.txt".into(),
-                        template: false,
-                        context: None,
-                    },
-                ],
-                start_after: vec![],
-                restart_on_fail: None,
-                probes: IndexMap::new(),
-            },
-        );
-        let setup = SetupJson {
-            name: "test".into(),
-            services,
-            targets: IndexMap::new(),
-            defaults: None,
-            files: vec![],
-            volumes: IndexMap::new(),
-        };
-
-        let err = validate(&setup, &tmp).unwrap_err();
-        let msg = err.to_string();
-        // Dockerfile + 2 missing files = 3 errors
-        assert_eq!(msg.matches('\n').count(), 2, "expected 3 errors: {msg}");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn validate_all_present() {
-        let tmp = std::env::temp_dir().join("gantry_test_validate_ok");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("migrations")).unwrap();
-        fs::write(tmp.join("Dockerfile"), "FROM alpine").unwrap();
-        fs::write(tmp.join("config.tmpl"), "port = {{ port }}").unwrap();
-
-        let mut services = IndexMap::new();
-        services.insert(
-            "app".into(),
-            ServiceDef {
-                container_name: "test-app".into(),
-                config: None,
-                image: ImageDef::Build {
-                    build: BuildDef {
-                        context: ".".into(),
-                        dockerfile: "Dockerfile".into(),
-                    },
-                },
-                env: IndexMap::new(),
-                ports: vec![],
-                volumes: vec![],
-                command: None,
-                entrypoint: None,
-                user: None,
-                working_dir: None,
-                hostname: None,
-                cap_add: vec![],
-                cap_drop: vec![],
-                privileged: None,
-                labels: IndexMap::new(),
-                extra_hosts: vec![],
-                init: None,
-                stop_grace_period: None,
-                files: vec![
-                    FileDef {
-                        src: "config.tmpl".into(),
-                        dst: "config.toml".into(),
-                        template: true,
-                        context: None,
-                    },
-                    FileDef {
-                        src: "migrations/".into(),
-                        dst: "migrations/".into(),
-                        template: false,
-                        context: None,
-                    },
-                ],
-                start_after: vec![],
-                restart_on_fail: None,
-                probes: IndexMap::new(),
-            },
-        );
-        let setup = SetupJson {
-            name: "test".into(),
-            services,
-            targets: IndexMap::new(),
-            defaults: None,
-            files: vec![],
-            volumes: IndexMap::new(),
-        };
-
-        assert!(validate(&setup, &tmp).is_ok());
-        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(error.lines().count(), 4, "{error}");
     }
 }

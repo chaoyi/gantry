@@ -4,29 +4,53 @@ import "strings"
 
 // ── Types ──
 
+// Setup and service names become Compose project and service names and
+// output directories.
+#Name: =~"^[a-z0-9][a-z0-9_-]*$"
+
+// A relative path without "..": joined to a directory, it stays inside it.
+#InnerPath: =~"[^./]" & !~"^/" & !~#"(^|/)\.\.(/|$)"#
+
+// A probe timeout as gantry reads it: 100ms, 10s, 2m.
+#Duration: =~"^[0-9]+(ms|s|m)$"
+
 #Service: {
-	config?:          _
-	container_name?:  string
-	image:            #Image
-	env?:             {[string]: string}
-	ports?:           [...string]
-	volumes?:         [...string]
-	command?:         string | [...string]
-	files?:           [...#File]
-	start_after?:     [...string]
-	restart_on_fail?: bool
-	probes: {[string]: #ProbeEntry}
+	config?:            _ // Template parameters for reusable services; not emitted.
+	container_name?:    string
+	image:              #Image
+	command?:           string | [...string]
+	entrypoint?:        string | [...string]
+	user?:              string
+	working_dir?:       string
+	hostname?:          string
+	env?:               {[string]: string}
+	ports?:             [...string] // Compose syntax: "5432" publishes on an ephemeral host port.
+	volumes?:           [...string]
+	cap_add?:           [...string]
+	cap_drop?:          [...string]
+	privileged?:        bool
+	labels?:            {[string]: string}
+	extra_hosts?:       [...string]
+	init?:              bool
+	stop_grace_period?: string // Compose duration, e.g. 1m30s.
+	files?:             [...#File]
+	start_after?:       [...string]
+	probes: {
+		[string]: #ProbeEntry
+		["ready"]: readiness?: true
+	}
 }
 
 #Image: string | {build: #BuildDef}
 
 #BuildDef: {
 	context:    string
-	dockerfile: string
+	dockerfile: #InnerPath // Relative to context.
 }
 
 #ProbeEntry: {
 	probe:       #Probe
+	readiness?:  bool // Defaults to true. False leaves this probe available to explicit references.
 	depends_on?: [...string]
 }
 
@@ -34,15 +58,16 @@ import "strings"
 
 #TcpProbe: {
 	type:     "tcp"
+	host?:    string // Defaults to the service name.
 	port:     int & >0 & <=65535
-	timeout?: string
+	timeout?: #Duration
 }
 
 #LogProbe: {
 	type:     "log"
 	success:  string
 	failure?: string
-	timeout?: string
+	timeout?: #Duration
 }
 
 #MetaProbe: {
@@ -51,9 +76,9 @@ import "strings"
 
 #File: {
 	src:       string
-	dst:       string
+	dst:       #InnerPath
 	template?: bool
-	context?: _   // any JSON-serializable value (strings, numbers, bools, arrays, objects)
+	context?:  {...} // Template variables.
 }
 
 #Target: {
@@ -62,22 +87,26 @@ import "strings"
 }
 
 #Defaults: {
-	tcp_probe_timeout?: string
-	log_probe_timeout?: string
-	restart_on_fail?:   bool
+	tcp_probe_timeout?: #Duration
+	log_probe_timeout?: #Duration
 	probe_backoff?:     #Backoff
 }
 
 #Backoff: {
-	initial?:    string
-	max?:        string
+	initial?:    #Duration
+	max?:        #Duration
 	multiplier?: number & >0
+}
+
+#Volume: {
+	driver?: string
 }
 
 // ── Setup ──
 //
 // Declare services with local refs ("port" instead of "db.port").
-// Qualification (ref prefixing + auto-ready) is automatic.
+// Qualification prefixes them with the service name. gantry adds each
+// service's "ready" probe unless the service defines one.
 //
 // Usage:
 //   gantry.#Setup & {
@@ -86,14 +115,17 @@ import "strings"
 //   }
 
 #Setup: {
-	name:   string
-	input: {[string]: #Service}
+	name: #Name
+	// "gantry" is the supervisor's compose service.
+	input: {[N=string]: #Service & {_service: N & #Name & !="gantry"}}
 	services: (#Qualify & {_name_: name, "input": input}).output
 	targets?: {[string]: #Target}
 	defaults?: #Defaults
 	// Shared files rendered to output/shared/, not belonging to any service.
 	// Use for configs that reference multiple services' values.
 	files?: [...#File]
+	// Named volumes for services' volumes lists.
+	volumes?: {[string]: #Volume}
 }
 
 // ── Qualify (internal) ──
@@ -104,16 +136,12 @@ import "strings"
 	output: {
 		for svcName, svc in input {
 			"\(svcName)": {
+				// Every other field passes through, so new #Service fields need no change here.
+				for field, value in svc
+				if field != "config" && field != "start_after" && field != "probes" {
+					"\(field)": value
+				}
 				if svc.container_name == _|_ {container_name: "\(_name_)-\(svcName)"}
-				if svc.container_name != _|_ {container_name: svc.container_name}
-				if svc.config != _|_ {config: svc.config}
-				image: svc.image
-				if svc.env != _|_ {env: svc.env}
-				if svc.ports != _|_ {ports: svc.ports}
-				if svc.volumes != _|_ {volumes: svc.volumes}
-				if svc.command != _|_ {command: svc.command}
-				if svc.files != _|_ {files: svc.files}
-				if svc.restart_on_fail != _|_ {restart_on_fail: svc.restart_on_fail}
 				if svc.start_after != _|_ {
 					start_after: (#QualifyRefs & {name: svcName, refs: svc.start_after}).out
 				}
@@ -121,17 +149,9 @@ import "strings"
 					for pn, pe in svc.probes {
 						"\(pn)": {
 							probe: pe.probe
+							if pe.readiness != _|_ {readiness: pe.readiness}
 							if pe.depends_on != _|_ {
 								depends_on: (#QualifyRefs & {name: svcName, refs: pe.depends_on}).out
-							}
-						}
-					}
-					if svc.probes.ready == _|_ {
-						let _all = [for pn, _ in svc.probes {"\(svcName).\(pn)"}]
-						if len(_all) > 0 {
-							ready: {
-								probe: type: "meta"
-								depends_on: _all
 							}
 						}
 					}

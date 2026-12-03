@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+gantry = { path = "../gantry" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 indexmap.workspace = true
+signal-hook = "0.3"
+tempfile = "3"
 tera = "1"
-
-[dev-dependencies]
-gantry = { path = "../gantry" }

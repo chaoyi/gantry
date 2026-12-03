@@ -1,21 +1,15 @@
 pub mod log;
-pub mod meta;
 pub mod tcp;
 
 use std::time::{Duration, Instant};
 
-use crate::config::{BackoffConfig, ProbeConfig};
+use crate::config::{BackoffConfig, DefaultsConfig, ProbeConfig};
+use crate::docker::{ContainerRun, DockerClient};
 
 #[derive(Debug, Clone)]
 pub enum ProbeResult {
     Ok { duration_ms: u64 },
     Failed { error: String, duration_ms: u64 },
-}
-
-impl ProbeResult {
-    pub fn is_ok(&self) -> bool {
-        matches!(self, Self::Ok { .. })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,101 +87,77 @@ impl ProbeOutcome {
     }
 }
 
-/// Run a probe with retry + backoff. Used by start/restart/converge.
-/// `log_since` is a unix timestamp — log probes only read logs after this time.
-/// Use the container's started_at timestamp to avoid matching old log lines.
+/// Wait for readiness within the shared operation budget.
 pub async fn run_with_retry(
-    docker: &bollard::Docker,
+    docker: &DockerClient,
     service_name: &str,
-    container_name: &str,
-    probe_config: &ProbeConfig,
-    timeout: Duration,
-    backoff: &BackoffConfig,
-    log_since: i64,
+    run: &ContainerRun,
+    config: &ProbeConfig,
+    remaining: Duration,
+    defaults: &DefaultsConfig,
 ) -> ProbeOutcome {
-    match probe_config {
-        ProbeConfig::Tcp {
-            host,
-            port,
-            timeout: probe_timeout,
-        } => {
-            let probe_host = host.as_deref().unwrap_or(service_name);
-            let deadline = (*probe_timeout).min(timeout);
-            tcp::probe_tcp(probe_host, *port, deadline, backoff).await
-        }
-        ProbeConfig::Log {
-            success,
-            failure,
-            timeout: probe_timeout,
-        } => {
-            let deadline = (*probe_timeout).min(timeout);
-            let (result, matched) = log::probe_log(
-                docker,
-                container_name,
-                success,
-                failure.as_deref(),
-                deadline,
-                log_since,
-                true,
-            )
-            .await;
-            ProbeOutcome::single(result, &format!("log \"{}\"", truncate(success, 40)))
-                .with_matched_lines(matched)
-        }
-        ProbeConfig::Meta => ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 0 }),
-    }
+    run_probe(docker, service_name, run, config, remaining, defaults, true).await
 }
 
-/// Run a single-attempt probe. Used by reprobe and converge phase 2.
-/// For log probes, checks the tail of existing logs (doesn't wait for new output).
+/// Read one current observation without waiting for new log records or retrying TCP.
 pub async fn run_single_attempt(
-    docker: &bollard::Docker,
+    docker: &DockerClient,
     service_name: &str,
-    container_name: &str,
-    probe_config: &ProbeConfig,
-    timeout: Duration,
-    log_since: i64,
+    run: &ContainerRun,
+    config: &ProbeConfig,
+    remaining: Duration,
+    defaults: &DefaultsConfig,
 ) -> ProbeOutcome {
-    match probe_config {
+    run_probe(
+        docker,
+        service_name,
+        run,
+        config,
+        remaining,
+        defaults,
+        false,
+    )
+    .await
+}
+
+async fn run_probe(
+    docker: &DockerClient,
+    service_name: &str,
+    run: &ContainerRun,
+    config: &ProbeConfig,
+    remaining: Duration,
+    defaults: &DefaultsConfig,
+    wait: bool,
+) -> ProbeOutcome {
+    let timeout = config.timeout(defaults).unwrap_or(remaining).min(remaining);
+    match config {
         ProbeConfig::Tcp { host, port, .. } => {
-            let probe_host = host.as_deref().unwrap_or(service_name);
-            let connect_timeout = timeout.min(Duration::from_secs(5));
-            let detail = format!("tcp :{port}");
+            let host = host.as_deref().unwrap_or(service_name);
+            if wait {
+                return tcp::probe_tcp(host, *port, timeout, &defaults.probe_backoff).await;
+            }
             let start = Instant::now();
-            let result = match tokio::time::timeout(
-                connect_timeout,
-                tokio::net::TcpStream::connect(format!("{probe_host}:{port}")),
-            )
-            .await
-            {
-                Ok(Ok(_)) => ProbeResult::Ok {
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
+            let connect = tokio::net::TcpStream::connect((host, *port));
+            let response = tokio::time::timeout(timeout.min(Duration::from_secs(5)), connect).await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let result = match response {
+                Ok(Ok(_)) => ProbeResult::Ok { duration_ms },
                 Ok(Err(e)) => ProbeResult::Failed {
                     error: e.to_string(),
-                    duration_ms: start.elapsed().as_millis() as u64,
+                    duration_ms,
                 },
                 Err(_) => ProbeResult::Failed {
                     error: "timeout".into(),
-                    duration_ms: start.elapsed().as_millis() as u64,
+                    duration_ms,
                 },
             };
-            ProbeOutcome::single(result, &detail)
+            ProbeOutcome::single(result, &format!("tcp :{port}"))
         }
         ProbeConfig::Log {
             success, failure, ..
         } => {
-            // Reprobe: scan logs since last known good point — avoids matching old data
-            let (result, matched) = log::probe_log(
-                docker,
-                container_name,
-                success,
-                failure.as_deref(),
-                Duration::ZERO,
-                log_since,
-                false,
-            )
-            .await;
+            let (result, matched) =
+                log::probe_log(docker, run, success, failure.as_deref(), timeout, wait).await;
             ProbeOutcome::single(result, &format!("log \"{}\"", truncate(success, 40)))
                 .with_matched_lines(matched)
         }
@@ -226,7 +196,9 @@ impl Iterator for BackoffIter {
 
     fn next(&mut self) -> Option<Duration> {
         let val = self.current;
-        self.current = self.current.mul_f64(self.multiplier).min(self.max);
+        self.current = Duration::try_from_secs_f64(self.current.as_secs_f64() * self.multiplier)
+            .unwrap_or(self.max)
+            .min(self.max);
         Some(val)
     }
 }

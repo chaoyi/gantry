@@ -1,56 +1,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::Html;
-use axum::response::Json;
-use axum::routing::{get, post};
-use serde::Deserialize;
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{MethodRouter, get, post};
+use axum::{Router, middleware};
+use serde::{Deserialize, Serialize};
 
+use super::error::{ApiError, json_errors};
+use super::origin::same_origin;
+use super::view::View;
 use crate::api::AppState;
+use crate::config::GantryConfig;
 use crate::error::GantryError;
 use crate::ops::OpResponse;
 
-#[derive(Deserialize)]
-pub struct TimeoutQuery {
-    #[serde(default = "default_timeout")]
-    pub timeout: u64,
-}
-
-#[derive(Deserialize)]
-pub struct ConvergeQuery {
-    #[serde(default = "default_timeout")]
-    pub timeout: u64,
-    #[serde(default)]
-    pub skip_restart: bool,
-}
-
-fn default_timeout() -> u64 {
+pub(super) fn default_timeout() -> u64 {
     60
-}
-
-type ApiResult = std::result::Result<Json<OpResponse>, (StatusCode, Json<OpResponse>)>;
-
-fn err_response(e: GantryError) -> (StatusCode, Json<OpResponse>) {
-    let (status, error_str) = match &e {
-        GantryError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
-        GantryError::Conflict(_) => (StatusCode::CONFLICT, e.to_string()),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    (
-        status,
-        Json(OpResponse {
-            result: "failed".to_string(),
-            duration_ms: 0,
-            error: Some(error_str),
-            not_green: vec![],
-            actions: Default::default(),
-            probes: Default::default(),
-            targets: Default::default(),
-        }),
-    )
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -62,329 +29,343 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/target/{name}", get(get_target))
         .route("/api/graph", get(get_graph))
         // Operations
-        .route("/api/stop/service/{name}", post(stop_service))
-        .route("/api/start/service/{name}", post(start_service))
-        .route("/api/restart/service/{name}", post(restart_service))
-        .route("/api/converge/target/{name}", post(converge_target))
-        .route("/api/reprobe/service/{name}", post(reprobe_service))
-        .route("/api/reprobe/target/{name}", post(reprobe_target))
-        .route("/api/reprobe/all", post(reprobe_all))
+        .route("/api/converge/target/{name}", Op::Converge.route())
+        .route("/api/start/service/{name}", Op::Start.route())
+        .route("/api/stop/service/{name}", Op::Stop.route())
+        .route("/api/restart/service/{name}", Op::Restart.route())
+        .route("/api/reprobe/service/{name}", Op::ReprobeService.route())
+        .route("/api/reprobe/target/{name}", Op::ReprobeTarget.route())
+        .route("/api/reprobe/all", Op::ReprobeAll.route())
         .route("/api/message", post(post_message))
-        // WebSocket + UI
+        // WebSockets
         .route("/api/ws", get(super::ws::ws_handler))
+        .route("/api/watch/target/{name}", get(super::watch::upgrade))
+        // UI
         .route("/", get(serve_ui))
+        .route("/ui/app.css", get(serve_css))
+        .route("/ui/app.js", get(serve_js))
         .route("/ui/elk.bundled.js", get(serve_elk))
+        .layer(middleware::from_fn(json_errors))
+        .layer(middleware::from_fn(same_origin))
         .with_state(state)
 }
 
-async fn api_discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let services: Vec<String> = state.services.read().await.keys().cloned().collect();
-    let targets: Vec<String> = state.targets.read().await.keys().cloned().collect();
+#[derive(Serialize)]
+struct Endpoint {
+    method: &'static str,
+    path: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'static str>,
+    description: &'static str,
+}
 
-    Json(serde_json::json!({
-        "name": "gantry",
-        "endpoints": [
-            {"method": "GET",  "path": "/api/status",         "description": "Health summary: target/service states with reasons."},
-            {"method": "GET",  "path": "/api/service/:name",  "description": "Service detail: probes, errors, log matches, deps."},
-            {"method": "GET",  "path": "/api/target/:name",   "description": "Target detail: root causes, service states."},
-            {"method": "GET",  "path": "/api/graph",          "description": "Full topology with probe-level detail (for UI)."},
-            {"method": "POST", "path": "/api/converge/target/:name", "params": "?timeout=N&skip_restart=true", "description": "Bring target to green: start services, probe, restart on failure."},
-            {"method": "POST", "path": "/api/stop/service/:name",    "description": "Stop a service and propagate state."},
-            {"method": "POST", "path": "/api/start/service/:name",   "params": "?timeout=N", "description": "Start a service and wait for probes."},
-            {"method": "POST", "path": "/api/restart/service/:name", "params": "?timeout=N", "description": "Stop then start a service."},
-            {"method": "POST", "path": "/api/reprobe/service/:name", "params": "?timeout=N", "description": "Re-check probes on a running service."},
-            {"method": "POST", "path": "/api/reprobe/target/:name",  "params": "?timeout=N", "description": "Re-check probes for all services in a target."},
-            {"method": "POST", "path": "/api/reprobe/all",           "params": "?timeout=N", "description": "Re-check all probes."},
-            {"method": "GET",  "path": "/api/ws",     "description": "WebSocket event stream (real-time state changes)."},
-        ],
-        "services": services,
-        "targets": targets,
-        "concurrency": "One write operation at a time. Returns 409 Conflict if busy.",
-    }))
+const fn endpoint(
+    method: &'static str,
+    path: &'static str,
+    params: Option<&'static str>,
+    description: &'static str,
+) -> Endpoint {
+    Endpoint {
+        method,
+        path,
+        params,
+        description,
+    }
+}
+
+const TIMEOUT: Option<&str> = Some("?timeout=N");
+
+/// Every API route, as `GET /api` lists it.
+const ENDPOINTS: &[Endpoint] = &[
+    endpoint("GET", "/api", None, "This interface description."),
+    endpoint(
+        "GET",
+        "/api/status",
+        None,
+        "Last observed target and service health with reasons.",
+    ),
+    endpoint(
+        "GET",
+        "/api/service/:name",
+        None,
+        "Service detail: probes, errors, log matches, deps.",
+    ),
+    endpoint(
+        "GET",
+        "/api/target/:name",
+        None,
+        "Target detail: root causes, service states.",
+    ),
+    endpoint(
+        "GET",
+        "/api/graph",
+        None,
+        "Full topology with probe-level detail (for UI).",
+    ),
+    endpoint(
+        "POST",
+        "/api/converge/target/:name",
+        TIMEOUT,
+        "Start required stopped services once and wait for fresh target readiness.",
+    ),
+    endpoint(
+        "POST",
+        "/api/start/service/:name",
+        TIMEOUT,
+        "Start a service and wait for probes.",
+    ),
+    endpoint(
+        "POST",
+        "/api/stop/service/:name",
+        None,
+        "Stop a service and propagate state.",
+    ),
+    endpoint(
+        "POST",
+        "/api/restart/service/:name",
+        TIMEOUT,
+        "Stop then start a service.",
+    ),
+    endpoint(
+        "POST",
+        "/api/reprobe/service/:name",
+        TIMEOUT,
+        "Re-check probes on a running service.",
+    ),
+    endpoint(
+        "POST",
+        "/api/reprobe/target/:name",
+        TIMEOUT,
+        "Check the target's required probes and health dependencies without starting services.",
+    ),
+    endpoint(
+        "POST",
+        "/api/reprobe/all",
+        TIMEOUT,
+        "Check all running services and their health dependencies.",
+    ),
+    endpoint(
+        "POST",
+        "/api/message",
+        None,
+        "Post {\"text\": ...}, at most 4096 bytes, to the live event stream.",
+    ),
+    endpoint(
+        "WS",
+        "/api/ws",
+        None,
+        "Live events: a snapshot with recent event history, then each event.",
+    ),
+    endpoint(
+        "WS",
+        "/api/watch/target/:name",
+        Some("?timeout=N&expect=service.probe&contains=literal"),
+        "Watch a ready target during a test. Wait for armed, run the test, then send finish. Optional expect emits matched on fresh evidence.",
+    ),
+];
+
+#[derive(Serialize)]
+struct Discovery<'a> {
+    name: &'static str,
+    endpoints: &'static [Endpoint],
+    services: Vec<&'a str>,
+    targets: Vec<&'a str>,
+    concurrency: &'static str,
+}
+
+async fn api_discovery(State(state): State<Arc<AppState>>) -> Response {
+    Json(Discovery {
+        name: "gantry",
+        endpoints: ENDPOINTS,
+        services: state.config.services.keys().map(String::as_str).collect(),
+        targets: state.config.targets.keys().map(String::as_str).collect(),
+        concurrency: "One write operation at a time. Returns 409 Conflict if busy.",
+    })
+    .into_response()
 }
 
 /// Concise health summary for AI callers. No probe detail — just service/target
 /// states with human-readable reasons.
-async fn get_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let (svcs, tgts) = super::state::compute_display(&state).await;
+async fn get_status(State(state): State<Arc<AppState>>) -> Response {
+    Json(View::read(&state).await.status()).into_response()
+}
 
-    let all_green =
-        svcs.values().all(|s| s.state == "green") && tgts.values().all(|t| t.state == "green");
-
-    let mut svc_map = serde_json::Map::new();
-    for (name, sv) in &svcs {
-        let mut entry = serde_json::json!({ "state": sv.state });
-        if let Some(r) = &sv.reason {
-            entry["reason"] = serde_json::json!(r);
-        }
-        svc_map.insert(name.clone(), entry);
-    }
-
-    let mut tgt_map = serde_json::Map::new();
-    for (name, tv) in &tgts {
-        let mut entry = serde_json::json!({ "state": tv.state });
-        if let Some(r) = &tv.reason {
-            entry["reason"] = serde_json::json!(r);
-        }
-        tgt_map.insert(name.clone(), entry);
-    }
-
-    let current_op = state.op_lock.current_op();
-
-    Json(serde_json::json!({
-        "healthy": all_green,
-        "services": svc_map,
-        "targets": tgt_map,
-        "current_op": current_op,
-    }))
+/// Single endpoint for topology + live state. Includes config details (probe_type,
+/// container) and runtime state (service/probe/target states) so AI agents need one call.
+async fn get_graph(State(state): State<Arc<AppState>>) -> Response {
+    Json(View::read(&state).await.graph()).into_response()
 }
 
 /// Per-service detail: state, reason, probes with errors/logs/deps.
 async fn get_service(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
-    let services = state.services.read().await;
-    let targets = state.targets.read().await;
-    let active = crate::model::active_services(&services, &targets);
-    let Some(svc) = services.get(&name) else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-
-    let is_active = active.contains(name.as_str());
-    let display = crate::model::SvcDisplayState::from_service_active(svc, is_active);
-
-    let reason = crate::ops::compute_svc_reason(display, svc);
-
-    // Build probe details
-    let mut probes = serde_json::Map::new();
-    for (probe_name, probe_rt) in &svc.probes {
-        let probe_display =
-            crate::model::ProbeDisplayState::from_probe(probe_rt, svc.state).as_str();
-        let mut p = serde_json::json!({
-            "state": probe_display,
-            "probe_type": probe_rt.probe_config.display_type(),
-            "depends_on": probe_rt.depends_on.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
-        });
-        if let Some(r) = probe_rt.state.short_reason() {
-            p["reason"] = serde_json::json!(r);
-        }
-        if let Some(ref e) = probe_rt.last_error {
-            p["error"] = serde_json::json!(e);
-        }
-        if let Some(ms) = probe_rt.last_probe_ms {
-            p["probe_ms"] = serde_json::json!(ms);
-        }
-        if let Some(ref log) = probe_rt.last_log_match {
-            p["log"] = serde_json::json!(log);
-        }
-        // For DepRed, include which dep is blocking
-        if let crate::model::ProbeState::Red(crate::model::RedReason::DepRed { ref dep }) =
-            probe_rt.state
-        {
-            p["blocked_by"] = serde_json::json!(dep.to_string());
-        }
-        probes.insert(probe_name.clone(), p);
-    }
-
-    let mut result = serde_json::json!({
-        "name": name,
-        "state": display.as_str(),
-        "runtime": svc.state.as_str(),
-        "container": svc.container,
-        "restart_on_fail": svc.restart_on_fail,
-        "start_after": svc.start_after.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
-        "probes": probes,
-    });
-    if let Some(r) = reason {
-        result["reason"] = serde_json::json!(r);
-    }
-    Ok(Json(result))
+) -> Result<Response, ApiError> {
+    let view = View::read(&state).await;
+    let detail = view
+        .service(&name)
+        .ok_or_else(|| GantryError::NotFound(format!("service '{name}' not found")))?;
+    Ok(Json(detail).into_response())
 }
 
 /// Per-target detail: state, root causes, service states.
 async fn get_target(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
-    let services = state.services.read().await;
-    let targets = state.targets.read().await;
-    let Some(tgt) = targets.get(&name) else {
-        return Err(StatusCode::NOT_FOUND);
-    };
+) -> Result<Response, ApiError> {
+    let view = View::read(&state).await;
+    let detail = view
+        .target(&name)
+        .ok_or_else(|| GantryError::NotFound(format!("target '{name}' not found")))?;
+    Ok(Json(detail).into_response())
+}
 
-    let current = tgt.state(&services, &targets);
-    let active = crate::model::active_services(&services, &targets);
+/// The control operations. Each holds the operation lock while it runs.
+#[derive(Clone, Copy)]
+enum Op {
+    Converge,
+    Start,
+    Stop,
+    Restart,
+    ReprobeService,
+    ReprobeTarget,
+    ReprobeAll,
+}
 
-    // Compute root cause reasons
-    let reasons = crate::ops::compute_target_reasons(&current, &services);
+#[derive(Deserialize)]
+struct OpQuery {
+    #[serde(default = "default_timeout")]
+    timeout: u64,
+}
 
-    // Build service states for services in this target
-    let mut svc_states = serde_json::Map::new();
-    let target_services: std::collections::HashSet<String> = tgt
-        .transitive_probes
-        .iter()
-        .map(|p| p.service.clone())
-        .collect();
-    for svc_name in &target_services {
-        if let Some(svc) = services.get(svc_name) {
-            let is_active = active.contains(svc_name.as_str());
-            let display = crate::model::SvcDisplayState::from_service_active(svc, is_active);
-            let mut entry = serde_json::json!({ "state": display.as_str() });
-            let svc_reason = crate::ops::compute_svc_reason(display, svc);
-            if let Some(r) = svc_reason {
-                entry["reason"] = serde_json::json!(r);
-            }
-            svc_states.insert(svc_name.clone(), entry);
+impl Op {
+    fn route(self) -> MethodRouter<Arc<AppState>> {
+        post(
+            move |State(state): State<Arc<AppState>>,
+                  name: Option<Path<String>>,
+                  query: Result<Query<OpQuery>, QueryRejection>| async move {
+                let name = name.map(|Path(name)| name).unwrap_or_default();
+                self.run(&state, &name, query).await.map(Json)
+            },
+        )
+    }
+
+    /// Validate the request, then take the lock: a bad request is reported
+    /// as such even while another operation runs.
+    async fn run(
+        self,
+        state: &Arc<AppState>,
+        name: &str,
+        query: Result<Query<OpQuery>, QueryRejection>,
+    ) -> crate::error::Result<OpResponse> {
+        let Query(query) = query.map_err(|e| GantryError::Validation(e.body_text()))?;
+        if query.timeout == 0 {
+            return Err(GantryError::Validation("timeout must be positive".into()));
+        }
+        let timeout = Duration::from_secs(query.timeout);
+        self.check_scope(&state.config, name)?;
+        let guard = state.op_lock.try_acquire(&self.label(name))?;
+        // The operation runs in its own task, bounded by its timeout. A client
+        // that disconnects must not cancel it half-way: that would skip its
+        // completion event and leave its probes marked as being checked.
+        let state = Arc::clone(state);
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            self.execute(&state, &name, timeout).await
+        })
+        .await
+        .map_err(|e| GantryError::Operation(format!("operation task failed: {e}")))?
+    }
+
+    async fn execute(
+        self,
+        state: &Arc<AppState>,
+        name: &str,
+        timeout: Duration,
+    ) -> crate::error::Result<OpResponse> {
+        match self {
+            Op::Converge => crate::ops::converge::converge(state, name, timeout).await,
+            Op::Start => crate::ops::start::start(state, name, timeout).await,
+            Op::Stop => crate::ops::stop::stop(state, name).await,
+            Op::Restart => crate::ops::restart::restart(state, name, timeout).await,
+            Op::ReprobeService => crate::ops::reprobe::reprobe_service(state, name, timeout).await,
+            Op::ReprobeTarget => crate::ops::reprobe::reprobe_target(state, name, timeout).await,
+            Op::ReprobeAll => crate::ops::reprobe::reprobe_all(state, timeout).await,
         }
     }
 
-    let mut result = serde_json::json!({
-        "name": name,
-        "state": current.as_str(),
-        "depends_on": tgt.depends_on_targets,
-        "services": svc_states,
-    });
-    if !reasons.is_empty() {
-        result["reasons"] = serde_json::json!(reasons);
+    fn check_scope(self, config: &GantryConfig, name: &str) -> crate::error::Result<()> {
+        let (kind, known) = match self {
+            Op::ReprobeAll => return Ok(()),
+            Op::Converge | Op::ReprobeTarget => ("target", config.targets.contains_key(name)),
+            _ => ("service", config.services.contains_key(name)),
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(GantryError::NotFound(format!("{kind} '{name}' not found")))
+        }
     }
-    Ok(Json(result))
+
+    /// The `current_op` reported while this operation holds the lock.
+    fn label(self, name: &str) -> String {
+        let verb = match self {
+            Op::ReprobeAll => return "reprobe all".into(),
+            Op::Converge => "converge",
+            Op::Start => "start",
+            Op::Stop => "stop",
+            Op::Restart => "restart",
+            Op::ReprobeService | Op::ReprobeTarget => "reprobe",
+        };
+        format!("{verb} {name}")
+    }
 }
 
-async fn stop_service(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("stop {name}"))
-        .map_err(err_response)?;
-    state
-        .events
-        .emit(crate::events::Event::op_start("stop", &name));
-    crate::ops::stop::stop(&state, &name)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn start_service(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Query(q): Query<TimeoutQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("start {name}"))
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::start::start(&state, &name, timeout, true)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn restart_service(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Query(q): Query<TimeoutQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("restart {name}"))
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::restart::restart(&state, &name, timeout)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn converge_target(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Query(q): Query<ConvergeQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("converge {name}"))
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::converge::converge(&state, &name, timeout, !q.skip_restart)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn reprobe_service(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Query(q): Query<TimeoutQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("reprobe {name}"))
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::reprobe::reprobe_service(&state, &name, timeout)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn reprobe_target(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Query(q): Query<TimeoutQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire(&format!("reprobe {name}"))
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::reprobe::reprobe_target(&state, &name, timeout)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
-
-async fn reprobe_all(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<TimeoutQuery>,
-) -> ApiResult {
-    let _guard = state
-        .op_lock
-        .try_acquire("reprobe all")
-        .map_err(err_response)?;
-    let timeout = Duration::from_secs(q.timeout);
-    crate::ops::reprobe::reprobe_all(&state, timeout)
-        .await
-        .map(Json)
-        .map_err(err_response)
-}
+/// The longest message accepted, in bytes. The event history retains
+/// messages, so their size bounds its memory.
+const MESSAGE_LIMIT: usize = 4096;
 
 async fn post_message(
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.len() > MESSAGE_LIMIT {
+        return Err(GantryError::Validation(format!(
+            "text is {} bytes; the limit is {MESSAGE_LIMIT}",
+            text.len()
+        ))
+        .into());
+    }
     state.events.emit(crate::events::Event::message(text));
-    Json(serde_json::json!({"ok": true}))
-}
-
-/// Single endpoint for topology + live state. Includes config details (probe_type,
-/// container) and runtime state (service/probe/target states) so AI agents need one call.
-async fn get_graph(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(super::state::build_graph_json(&state).await)
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn serve_ui() -> Html<&'static str> {
     Html(include_str!("../../ui/index.html"))
 }
 
-async fn serve_elk() -> (
+type Asset = (
     [(axum::http::header::HeaderName, &'static str); 1],
     &'static str,
-) {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/javascript")],
+);
+
+fn asset(content_type: &'static str, body: &'static str) -> Asset {
+    ([(axum::http::header::CONTENT_TYPE, content_type)], body)
+}
+
+async fn serve_css() -> Asset {
+    asset("text/css", include_str!("../../ui/app.css"))
+}
+
+async fn serve_js() -> Asset {
+    asset("application/javascript", include_str!("../../ui/app.js"))
+}
+
+async fn serve_elk() -> Asset {
+    asset(
+        "application/javascript",
         include_str!("../../ui/elk.bundled.js"),
     )
 }

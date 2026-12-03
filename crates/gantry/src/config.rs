@@ -6,7 +6,9 @@ use std::time::Duration;
 use crate::error::{GantryError, Result};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GantryConfig {
+    #[serde(deserialize_with = "deserialize_services")]
     pub services: IndexMap<String, ServiceConfig>,
     pub targets: IndexMap<String, TargetConfig>,
     #[serde(default)]
@@ -14,26 +16,32 @@ pub struct GantryConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub container: String,
     #[serde(default)]
     pub start_after: Vec<String>,
     #[serde(default)]
     pub probes: IndexMap<String, ProbeEntry>,
-    /// Whether converge should restart this service if probes fail.
-    /// Defaults to the value in `defaults.restart_on_fail` (true).
-    pub restart_on_fail: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeEntry {
     pub probe: ProbeConfig,
+    /// Include this probe in service readiness and service-wide checks.
+    #[serde(default = "default_readiness")]
+    pub readiness: bool,
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
 
+fn default_readiness() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeConfig {
     #[serde(rename = "tcp")]
     Tcp {
@@ -41,35 +49,58 @@ pub enum ProbeConfig {
         #[serde(default)]
         host: Option<String>,
         port: u16,
-        #[serde(
-            default = "default_tcp_timeout",
-            deserialize_with = "deserialize_duration"
-        )]
-        timeout: Duration,
+        #[serde(default, deserialize_with = "deserialize_optional_duration")]
+        timeout: Option<Duration>,
     },
     #[serde(rename = "log")]
     Log {
         success: String,
         #[serde(default)]
         failure: Option<String>,
-        #[serde(
-            default = "default_log_timeout",
-            deserialize_with = "deserialize_duration"
-        )]
-        timeout: Duration,
+        #[serde(default, deserialize_with = "deserialize_optional_duration")]
+        timeout: Option<Duration>,
     },
     #[serde(rename = "meta")]
     Meta,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetConfig {
     pub probes: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
 
+fn deserialize_services<'de, D>(
+    deserializer: D,
+) -> std::result::Result<IndexMap<String, ServiceConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let services = IndexMap::<String, ServiceConfig>::deserialize(deserializer)?;
+    for (service, config) in &services {
+        for (probe, entry) in &config.probes {
+            if probe == "ready" && !entry.readiness {
+                return Err(serde::de::Error::custom(format!(
+                    "probe {service}.ready: readiness must be true"
+                )));
+            }
+            if let ProbeConfig::Log {
+                success, failure, ..
+            } = &entry.probe
+            {
+                crate::probe::log::validate_patterns(success, failure.as_deref()).map_err(|e| {
+                    serde::de::Error::custom(format!("probe {service}.{probe}: {e}"))
+                })?;
+            }
+        }
+    }
+    Ok(services)
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsConfig {
     #[serde(
         default = "default_tcp_timeout",
@@ -83,12 +114,6 @@ pub struct DefaultsConfig {
     pub log_probe_timeout: Duration,
     #[serde(default)]
     pub probe_backoff: BackoffConfig,
-    #[serde(default = "default_restart_on_fail")]
-    pub restart_on_fail: bool,
-}
-
-fn default_restart_on_fail() -> bool {
-    true
 }
 
 impl Default for DefaultsConfig {
@@ -97,12 +122,12 @@ impl Default for DefaultsConfig {
             tcp_probe_timeout: default_tcp_timeout(),
             log_probe_timeout: default_log_timeout(),
             probe_backoff: BackoffConfig::default(),
-            restart_on_fail: default_restart_on_fail(),
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackoffConfig {
     #[serde(
         default = "default_backoff_initial",
@@ -152,6 +177,18 @@ where
     parse_duration(&s).map_err(serde::de::Error::custom)
 }
 
+fn deserialize_optional_duration<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Duration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|s| parse_duration(&s))
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
 pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     let s = s.trim();
     if let Some(ms) = s.strip_suffix("ms") {
@@ -171,7 +208,9 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
             .trim()
             .parse()
             .map_err(|e| format!("invalid duration: {e}"))?;
-        Ok(Duration::from_secs(n * 60))
+        n.checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("duration is too large: {s}"))
     } else {
         Err(format!(
             "invalid duration format: {s} (expected e.g. 100ms, 10s, 2m)"
@@ -180,6 +219,14 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
 }
 
 impl ProbeConfig {
+    pub fn timeout(&self, defaults: &DefaultsConfig) -> Option<Duration> {
+        match self {
+            Self::Tcp { timeout, .. } => Some(timeout.unwrap_or(defaults.tcp_probe_timeout)),
+            Self::Log { timeout, .. } => Some(timeout.unwrap_or(defaults.log_probe_timeout)),
+            Self::Meta => None,
+        }
+    }
+
     /// Human-readable probe type string for display (e.g. "tcp:5432", "log", "meta").
     pub fn display_type(&self) -> String {
         match self {
@@ -194,17 +241,27 @@ impl ProbeConfig {
     }
 }
 
-impl ServiceConfig {
-    pub fn restart_on_fail(&self, defaults: &DefaultsConfig) -> bool {
-        self.restart_on_fail.unwrap_or(defaults.restart_on_fail)
-    }
-}
-
 impl GantryConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| GantryError::Config(format!("failed to read {}: {e}", path.display())))?;
-        let mut config: GantryConfig = serde_yaml::from_str(&content)?;
+        Self::parse(&content)
+    }
+
+    /// Parse and normalize a gantry.yaml document. Reference and cycle checks
+    /// belong to `DependencyGraph::build`.
+    pub fn parse(content: &str) -> Result<Self> {
+        let mut config: GantryConfig = serde_yaml::from_str(content)?;
+        let backoff = &config.defaults.probe_backoff;
+        if backoff.initial.is_zero()
+            || backoff.max < backoff.initial
+            || !backoff.multiplier.is_finite()
+            || backoff.multiplier <= 0.0
+        {
+            return Err(GantryError::Config(
+                "probe_backoff requires 0 < initial <= max and a finite positive multiplier".into(),
+            ));
+        }
         config.auto_generate_ready_probes();
         config.topo_sort_probes();
         Ok(config)
@@ -264,21 +321,20 @@ impl GantryConfig {
 
     pub(crate) fn auto_generate_ready_probes(&mut self) {
         for (svc_name, svc) in &mut self.services {
-            if svc.probes.contains_key("ready") {
+            if svc.probes.is_empty() || svc.probes.contains_key("ready") {
                 continue;
             }
             let dep_probes: Vec<String> = svc
                 .probes
-                .keys()
-                .map(|probe_name| format!("{svc_name}.{probe_name}"))
+                .iter()
+                .filter(|(_, entry)| entry.readiness)
+                .map(|(probe_name, _)| format!("{svc_name}.{probe_name}"))
                 .collect();
-            if dep_probes.is_empty() {
-                continue;
-            }
             svc.probes.insert(
                 "ready".to_string(),
                 ProbeEntry {
                     probe: ProbeConfig::Meta,
+                    readiness: true,
                     depends_on: dep_probes,
                 },
             );
@@ -295,6 +351,92 @@ mod tests {
         assert_eq!(parse_duration("100ms").unwrap(), Duration::from_millis(100));
         assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert!(parse_duration("18446744073709551615m").is_err());
+    }
+
+    #[test]
+    fn invalid_log_patterns_name_the_probe_and_field() {
+        for (success, failure, field) in [("[", "^failed$", "success"), ("^ready$", "[", "failure")]
+        {
+            let yaml = format!(
+                "services:\n  db:\n    container: db\n    probes:\n      accepting:\n        probe: {{type: log, success: '{success}', failure: '{failure}'}}\ntargets: {{}}"
+            );
+            let error = serde_yaml::from_str::<GantryConfig>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("probe db.accepting: invalid {field} pattern")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_deadline_uses_defaults_unless_overridden() {
+        let config: GantryConfig = serde_yaml::from_str(
+            r#"
+services:
+  db:
+    container: db
+    probes:
+      tcp: {probe: {type: tcp, port: 80}}
+      log: {probe: {type: log, success: online}}
+      short: {probe: {type: log, success: online, timeout: 80ms}}
+targets: {}
+defaults: {tcp_probe_timeout: 2s, log_probe_timeout: 3s}
+"#,
+        )
+        .unwrap();
+        let probes = &config.services["db"].probes;
+        assert_eq!(
+            probes["tcp"].probe.timeout(&config.defaults),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            probes["log"].probe.timeout(&config.defaults),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            probes["short"].probe.timeout(&config.defaults),
+            Some(Duration::from_millis(80))
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_at_every_level() {
+        for (yaml, key) in [
+            ("services: {}\ntargets: {}\nextra: 1", "extra"),
+            (
+                "services: {db: {container: db, restart_on_fail: true}}\ntargets: {}",
+                "restart_on_fail",
+            ),
+            (
+                "services: {db: {container: db, probes: {p: {probe: {type: tcp, port: 1}, depend_on: [db.q]}}}}\ntargets: {}",
+                "depend_on",
+            ),
+            (
+                "services: {db: {container: db, probes: {p: {probe: {type: tcp, port: 1, sucess: x}}}}}\ntargets: {}",
+                "sucess",
+            ),
+            (
+                "services: {}\ntargets: {t: {probes: [], depend_on: []}}",
+                "depend_on",
+            ),
+            (
+                "services: {}\ntargets: {}\ndefaults: {restart_on_fail: false}",
+                "restart_on_fail",
+            ),
+            (
+                "services: {}\ntargets: {}\ndefaults: {probe_backoff: {inital: 1s}}",
+                "inital",
+            ),
+        ] {
+            let error = GantryConfig::parse(yaml).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("unknown field `{key}`")),
+                "{yaml}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -348,6 +490,52 @@ targets:
         assert!(matches!(ready.probe, ProbeConfig::Meta));
         assert!(ready.depends_on.contains(&"db.port".to_string()));
         assert!(ready.depends_on.contains(&"db.accepting".to_string()));
+    }
+
+    #[test]
+    fn target_only_probes_stay_selectable_outside_generated_readiness() {
+        let mut config: GantryConfig = serde_yaml::from_str(
+            r#"
+services:
+  worker:
+    container: worker
+    probes:
+      port: {probe: {type: tcp, port: 80}}
+      job: {probe: {type: log, success: done}, readiness: false, depends_on: [worker.port]}
+  observer:
+    container: observer
+    probes:
+      message: {probe: {type: log, success: delivered}, readiness: false}
+  empty: {container: empty}
+targets: {scenario: {probes: [worker.job, observer.message]}}
+"#,
+        )
+        .unwrap();
+        config.auto_generate_ready_probes();
+        let worker = &config.services["worker"].probes;
+        assert!(worker["port"].readiness);
+        assert!(!worker["job"].readiness);
+        assert_eq!(worker["job"].depends_on, ["worker.port"]);
+        assert_eq!(worker["ready"].depends_on, ["worker.port"]);
+        let observer = &config.services["observer"].probes;
+        assert!(observer["ready"].readiness);
+        assert!(observer["ready"].depends_on.is_empty());
+        assert!(config.services["empty"].probes.is_empty());
+        assert_eq!(
+            config.targets["scenario"].probes,
+            ["worker.job", "observer.message"]
+        );
+    }
+
+    #[test]
+    fn reserved_ready_cannot_opt_out_of_service_readiness() {
+        let yaml = "services: {db: {container: db, probes: {ready: {probe: {type: meta}, readiness: false}}}}\ntargets: {}";
+        let error = serde_yaml::from_str::<GantryConfig>(yaml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("probe db.ready: readiness must be true")
+        );
     }
 
     #[test]

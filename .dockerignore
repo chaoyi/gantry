@@ -1,6 +1,7 @@
 target/
 coverage/
 tests/
+!tests/fixtures/*/gantry.yaml
 .git/
 .github/
 *.profraw

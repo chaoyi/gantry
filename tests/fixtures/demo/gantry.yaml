@@ -1,16 +1,5 @@
-# Demo: 8 services in 2 isolated groups
-#
-# ── Group 1: Recovery behaviors (targets: infra, app) ──
-#   postgres, redis:  infrastructure
-#   crash-svc:   exits when redis down        (restart_on_fail: true)
-#   stuck-svc:   broken when postgres down    (restart_on_fail: true)
-#   slow-heal:   reconnects in ~20s           (restart_on_fail: true)
-#   fast-heal:   reconnects in ~2s            (restart_on_fail: false)
-#
-# ── Group 2: Flaky services (target: unstable) ──
-#   flaky-api:   crashes randomly after 10-30s  (restart_on_fail: true)
-#   doomed:      stops responding after ~5s     (restart_on_fail: false → converge fails)
-
+# Group 1 exercises normal startup and dependency failures.
+# Group 2 deliberately crashes or stops accepting connections.
 services:
   # ── Group 1: infra ──
   postgres:
@@ -67,7 +56,6 @@ services:
 
   fast-heal:
     container: demo-fast-heal
-    restart_on_fail: false
     start_after: [postgres.ready]
     probes:
       dep:
@@ -89,7 +77,6 @@ services:
 
   doomed:
     container: demo-doomed
-    restart_on_fail: false
     start_after: [flaky-api.ready]
     probes:
       dep:
@@ -106,6 +93,10 @@ targets:
   app:
     probes: [crash-svc.ready, stuck-svc.ready, slow-heal.ready, fast-heal.ready]
     depends_on: [infra]
+  fast:
+    probes: [fast-heal.ready]
+  crash:
+    probes: [crash-svc.ready]
   # Group 2 (fully isolated from group 1)
   unstable:
     probes: [doomed.ready]
@@ -116,5 +107,4 @@ targets:
 defaults:
   tcp_probe_timeout: 5s
   log_probe_timeout: 8s
-  restart_on_fail: true
   probe_backoff: { initial: 100ms, max: 2s, multiplier: 2 }

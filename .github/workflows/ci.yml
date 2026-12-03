@@ -12,6 +12,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -23,7 +24,7 @@ jobs:
             PROFILE=dev
             CHECK=true
           load: true
-          tags: ghcr.io/chaoyi/gantry:latest
+          tags: gantry:check
           cache-from: type=gha,scope=debug
           cache-to: type=gha,scope=debug,mode=max
       # CUE checks (separate — not in Docker)
@@ -32,8 +33,14 @@ jobs:
           version: v0.16.0
       - run: cue vet ./...
         working-directory: cue
-      - uses: dtolnay/rust-toolchain@stable
+      # The same Rust as the Dockerfile's builder image.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
       - uses: Swatinem/rust-cache@v2
+      # The Docker build has no cue binary, so it skips the tests that export CUE.
+      - name: gantry-cue tests with cue
+        run: cargo test -p gantry-cue
       - name: Generate and verify sample
         run: |
           cargo build -p gantry-cue
@@ -48,43 +55,78 @@ jobs:
           grep -q "volumes:" output/demo/docker-compose.yml
           grep -q "command:" output/demo/docker-compose.yml
 
+  # The gantry-test runner against a scripted WebSocket peer; no Docker or server build.
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: extractions/setup-just@v2
+      - run: just test-py-unit -v
+
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: extractions/setup-just@v2
+      - name: Download tla2tools.jar v1.7.4 (TLC 2.19)
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL --retry 3 -o "$jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          echo "TLA2TOOLS_JAR=$jar" >> "$GITHUB_ENV"
+      - run: just spec
+      - run: just spec-bugs
+
   e2e:
     needs: check
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    timeout-minutes: 45
+    env:
+      GANTRY_TEST_IMAGE: gantry:e2e
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      # Reuse debug image from check's GHA cache — no recompilation
+      # The compile layer comes from check's cache; CHECK only affects a later layer.
       - uses: docker/build-push-action@v5
         with:
           context: .
           build-args: PROFILE=dev
           load: true
-          tags: ghcr.io/chaoyi/gantry:latest
+          tags: ${{ env.GANTRY_TEST_IMAGE }}
           cache-from: type=gha,scope=debug
-      - name: Build demo services and start
-        run: |
-          cd tests/fixtures/demo
-          docker compose build
-          docker compose up --no-start
-          docker compose start gantry
-      - name: Wait for gantry
-        run: for i in $(seq 1 30); do curl -sf http://localhost:9090/api/graph && break || sleep 1; done
-      - name: Install test deps
-        run: pip install pytest requests
-      - name: Recovery tests
-        run: pytest tests/test_recovery.py tests/test_log_since.py -v --tb=short
-      - name: Fuzz
-        run: python3 tests/fuzz_ops.py 42 20
-      - name: Teardown
-        if: always()
-        run: cd tests/fixtures/demo && docker compose down --timeout 5 2>/dev/null || true
+      - uses: astral-sh/setup-uv@v6
+      - uses: extractions/setup-just@v2
+      # The session builds the fixture images and pulls missing base images itself.
+      - name: End-to-end tests
+        env:
+          GANTRY_TEST_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
+        run: just e2e-run -v --tb=short
+      - name: Upload Gantry and container logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-evidence
+          path: ${{ runner.temp }}/e2e-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
 
   publish:
-    needs: [check, e2e]
+    needs: [check, runner, spec, e2e]
     runs-on: ubuntu-latest
     if: github.event_name == 'push'
+    timeout-minutes: 45
+    # One publish at a time, so an earlier push cannot overwrite a later latest.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -93,8 +135,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100"
           targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
@@ -131,6 +174,11 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: "true"
         run: cargo build --release --target x86_64-unknown-linux-musl -p gantry-cue
+      # The release keeps its tag; point it at the commit this binary is built from.
+      - name: Move the rolling tag to this commit
+        run: |
+          git tag -f latest
+          git push -f origin refs/tags/latest
       - name: Update rolling release
         uses: softprops/action-gh-release@v2
         with:

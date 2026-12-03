@@ -4,11 +4,16 @@
 #   postgres, redis, crash-svc, stuck-svc, slow-heal, fast-heal
 #
 # Group 2 (targets: flaky-api-target, unstable) — converge failure:
-#   flaky-api (crashes randomly), doomed (stops responding, restart_on_fail=false)
+#   flaky-api (crashes after LIFETIME, default 90s),
+#   doomed (stops responding after ALIVE, default 10s)
+#
+# The fixture services share ../service.Dockerfile; each directory holds its entrypoint.
 
 services:
   gantry:
-    image: ghcr.io/chaoyi/gantry:latest
+    # A build of this checkout. Naming it after the published image would
+    # replace the local copy of that image.
+    image: gantry:dev
     build:
       context: ../../..
       dockerfile: Dockerfile
@@ -21,7 +26,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./gantry.yaml:/etc/gantry/config.yaml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   postgres:
     image: postgres:16-alpine
@@ -35,25 +40,25 @@ services:
     container_name: demo-redis
 
   crash-svc:
-    build: ./crash-svc
+    build: { context: ./crash-svc, dockerfile: ../../service.Dockerfile }
     container_name: demo-crash-svc
 
   stuck-svc:
-    build: ./stuck-svc
+    build: { context: ./stuck-svc, dockerfile: ../../service.Dockerfile }
     container_name: demo-stuck-svc
 
   slow-heal:
-    build: ./slow-heal
+    build: { context: ./slow-heal, dockerfile: ../../service.Dockerfile }
     container_name: demo-slow-heal
 
   fast-heal:
-    build: ./fast-heal
+    build: { context: ./fast-heal, dockerfile: ../../service.Dockerfile }
     container_name: demo-fast-heal
 
   flaky-api:
-    build: ./flaky-api
+    build: { context: ./flaky-api, dockerfile: ../../service.Dockerfile }
     container_name: demo-flaky-api
 
   doomed:
-    build: ./doomed
+    build: { context: ./doomed, dockerfile: ../../service.Dockerfile }
     container_name: demo-doomed

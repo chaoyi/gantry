@@ -1,6 +1,7 @@
 default:
     @just --list
 
+# Copy the schema to where the import github.com/chaoyi/gantry resolves
 vendor:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -11,8 +12,9 @@ vendor:
 check: vendor
     cue vet ./...
 
+# Build gantry-cue from this checkout and generate output/<setup>
 generate setup='demo': vendor
-    ../target/debug/gantry-cue setups/{{setup}}
+    cargo run --quiet -p gantry-cue -- setups/{{setup}}
 
 up setup='demo': (generate setup)
     #!/usr/bin/env bash

@@ -1,0 +1,6 @@
+# Python packages for the test suite and the standalone scenarios.
+# Run through uv, e.g. `uv run --isolated --no-project --with-requirements tests/requirements.txt pytest tests`.
+pytest==9.2.0
+pytest-timeout==2.4.0
+requests==2.34.2
+websocket-client==1.9.2

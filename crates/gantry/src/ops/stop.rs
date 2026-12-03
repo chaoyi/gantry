@@ -1,70 +1,91 @@
+use std::collections::VecDeque;
 use std::time::Instant;
+
+use indexmap::IndexMap;
 
 use crate::api::AppState;
 use crate::error::{GantryError, Result};
-use crate::model::ServiceState;
-use crate::ops::{
-    OpActions, OpResponse, ProbeStatus, emit_propagated_changes, emit_svc_display_states,
-    emit_target_states, mark_all_probes_red, propagate_all_pending,
-};
+use crate::model::{ProbeDisplayState, ProbeRef, ServiceState};
+use crate::ops::{OpActions, OpResponse, ProbeStatus, emit_target_states};
+use crate::watcher::refresh_service;
 
-pub async fn stop(state: &AppState, service_name: &str) -> Result<OpResponse> {
+/// Stop one service, reported as one stop operation.
+pub async fn stop(state: &AppState, name: &str) -> Result<OpResponse> {
+    if !state.config.services.contains_key(name) {
+        return Err(GantryError::NotFound(format!("service '{name}' not found")));
+    }
+    super::report(state, "stop", name, stop_service(state, name)).await
+}
+
+/// Stop without reporting an operation. Red cascades to health dependents.
+pub(super) async fn stop_service(state: &AppState, name: &str) -> Result<OpResponse> {
     let start = Instant::now();
     let mut actions = OpActions::default();
-    let mut probe_statuses: indexmap::IndexMap<String, ProbeStatus> = indexmap::IndexMap::new();
-
-    // Single write lock: check state + mark stopped + propagate.
-    // No gap between check and update → watcher can't intervene with "died external".
-    let (container_name, skip_docker_stop) = {
-        let mut services = state.services.write().await;
-        let Some(svc) = services.get_mut(service_name) else {
-            return Err(GantryError::NotFound(format!(
-                "service '{service_name}' not found"
-            )));
-        };
-
-        if svc.state == ServiceState::Stopped {
-            drop(services);
-            let target_statuses = emit_target_states(state, &[service_name]).await;
-            return Ok(OpResponse::ok(
-                start,
-                actions,
-                indexmap::IndexMap::new(),
-                target_statuses,
-            ));
+    let (status, run, _) = refresh_service(state, name).await?;
+    let mut probes = IndexMap::new();
+    if status != ServiceState::Stopped {
+        let mut before = IndexMap::new();
+        {
+            let runtime = state.runtime.read().await;
+            let services = &runtime.services;
+            let mut queue: VecDeque<_> = services[name]
+                .probes
+                .keys()
+                .map(|p| ProbeRef::new(name, p))
+                .collect();
+            while let Some(pr) = queue.pop_front() {
+                if before.contains_key(&pr) {
+                    continue;
+                }
+                let svc = &services[&pr.service];
+                let probe = &svc.probes[&pr.probe];
+                let display = ProbeDisplayState::from_probe(probe, svc.state).as_str();
+                queue.extend(
+                    state
+                        .graph
+                        .reverse_depends_on(&pr.to_string())
+                        .iter()
+                        .filter_map(|p| ProbeRef::parse(p)),
+                );
+                before.insert(pr, (display, probe.state.reason()));
+            }
         }
-
-        let skip = svc.state == ServiceState::Crashed;
-        let container = svc.container.clone();
-        svc.state = ServiceState::Stopped;
-        svc.generation += 1;
-
-        // Mark all probes red — collect changes for unified emission
-        let changes = mark_all_probes_red(service_name, svc, || crate::model::RedReason::Stopped);
-        emit_propagated_changes(state, &services, &changes, &mut probe_statuses);
-
-        // Propagate pending downstream
-        let changes = propagate_all_pending(&state.graph, service_name, &mut services);
-        emit_propagated_changes(state, &services, &changes, &mut probe_statuses);
-
-        (container, skip)
-    };
-
-    // Emit display states for all services (some may change due to propagation)
-    actions.stopped.push(service_name.to_string());
-    emit_svc_display_states(state).await;
-    let target_statuses = emit_target_states(state, &[service_name]).await;
-
-    // Stop the container (blocking — AI callers need to know when it's done).
-    // Errors are ignored since state is already correct.
-    if !skip_docker_stop && let Err(e) = state.docker.stop_container(&container_name).await {
-        tracing::warn!("svc [{service_name}] docker stop error (ignored): {e}");
+        let run = run.ok_or_else(|| GantryError::Operation(format!("no Docker run for {name}")))?;
+        // Recorded first: the event watcher may see the exit before Docker
+        // answers the stop. A crashed run is acknowledged as stopped.
+        state.runtime.write().await.services[name].stopping = Some(run.clone());
+        if status == ServiceState::Running {
+            state.docker.stop_container(&run.id).await?;
+        }
+        let (actual, _, _) = refresh_service(state, name).await?;
+        if actual != ServiceState::Stopped {
+            return Err(GantryError::Operation(format!(
+                "service {name} changed during stop and is {actual}"
+            )));
+        }
+        actions.stopped.push(name.into());
+        let runtime = state.runtime.read().await;
+        let services = &runtime.services;
+        for (pr, (prev, old_reason)) in before {
+            let svc = &services[&pr.service];
+            let probe = &svc.probes[&pr.probe];
+            let display = ProbeDisplayState::from_probe(probe, svc.state).as_str();
+            let reason = probe.state.reason();
+            if pr.service == name || display != prev || reason != old_reason {
+                probes.insert(
+                    pr.to_string(),
+                    ProbeStatus {
+                        state: display.into(),
+                        prev: prev.into(),
+                        reason,
+                        probe_ms: None,
+                        error: None,
+                        logs: None,
+                    },
+                );
+            }
+        }
     }
-
-    Ok(OpResponse::ok(
-        start,
-        actions,
-        probe_statuses,
-        target_statuses,
-    ))
+    let targets = emit_target_states(state, &[name]).await;
+    Ok(OpResponse::ok(start, actions, probes, targets))
 }

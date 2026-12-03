@@ -2,23 +2,28 @@
 """Randomized operation fuzzer for Gantry.
 Tests graph invariants, propagation correctness, and operation contracts."""
 
-import requests
 import random
 import sys
 import time
 import os
 from dataclasses import dataclass, field
 
-BASE = os.environ.get('GANTRY_URL', 'http://localhost:9090')
+import requests
+
+from gantry_client import Gantry, Graph, flatten_snapshot, graph_differences
+
+CLIENT = Gantry(os.environ.get('GANTRY_URL', 'http://localhost:9090'))
 N_ROUNDS = 50
 
 
 def api(method, path):
+    """Run an operation; the body records its HTTP status, or the transport error."""
     try:
-        r = getattr(requests, method)(f'{BASE}/api{path}', timeout=90)
-        return r.json()
-    except Exception as e:
-        return {'error': str(e)}
+        r = CLIENT.request(method, path, timeout=120)
+        body = r.json()
+    except (requests.RequestException, ValueError) as e:
+        return {'error': str(e), 'http_status': None}
+    return {**body, 'http_status': r.status_code}
 
 
 def probe_svc(probe_key):
@@ -38,9 +43,14 @@ class Snapshot:
         """Service is stopped or crashed at the runtime level."""
         return self.runtimes.get(svc_name) in ('stopped', 'crashed')
 
+    def graph(self):
+        """The display states in the shape gantry_client.flatten_graph returns."""
+        return Graph(self.services, self.runtimes, self.targets,
+                     {k: v['state'] for k, v in self.probes.items()})
+
     @staticmethod
     def capture():
-        g = api('get', '/graph')
+        g = CLIENT.graph()
         snap = Snapshot()
         for s in g.get('services', []):
             name = s['name']
@@ -58,7 +68,7 @@ class Snapshot:
 
 
 def reset():
-    targets = [t['name'] for t in api('get', '/graph').get('targets', [])]
+    targets = [t['name'] for t in CLIENT.graph().get('targets', [])]
     if not targets:
         return False
     for _ in range(3):
@@ -77,7 +87,7 @@ def reset():
 
 class Model:
     def __init__(self):
-        self.services = {}       # name → {probes, restart_on_fail}
+        self.services = {}       # name → {probes}
         self.deps = {}           # "svc.probe" → ["svc.probe", ...]
         self.rdeps = {}          # "svc.probe" → ["svc.probe", ...] (reverse)
         self.meta = set()        # set of meta probe keys
@@ -87,7 +97,7 @@ class Model:
     @classmethod
     def load_from_api(cls):
         m = cls()
-        g = requests.get(f'{BASE}/api/graph').json()
+        g = CLIENT.graph()
         for s in g['services']:
             name = s['name']
             probes = {}
@@ -101,7 +111,6 @@ class Model:
                     m.meta.add(key)
             m.services[name] = {
                 'probes': probes,
-                'restart_on_fail': s.get('restart_on_fail', True),
             }
         for t in g['targets']:
             m.tgt_probes[t['name']] = t.get('probes', [])
@@ -383,6 +392,10 @@ class Model:
         v = []
         op_type, op_arg = op
 
+        # Operations answer 200 with result ok or failed; the fuzzer runs one at a time.
+        if result.get('http_status') != 200:
+            v.append(f"http.status: {op_type} {op_arg} returned {result.get('http_status')}: {result.get('error')}")
+
         # ── Converge ──
         if op_type == 'converge' and result.get('result') == 'ok':
             if snap.targets.get(op_arg) != 'green':
@@ -391,9 +404,6 @@ class Model:
                 ps = snap.probes.get(pk, {}).get('state')
                 if ps != 'green':
                     v.append(f"contract.converge_ok_probe_not_green: {pk}={ps}")
-            for svc_name in result.get('actions', {}).get('restarted', []):
-                if snap.services.get(svc_name) != 'green':
-                    v.append(f"contract.restarted_not_green: {svc_name}={snap.services.get(svc_name)}")
             for svc_name in self.target_services(op_arg):
                 if snap.runtimes.get(svc_name) == 'stopped':
                     v.append(f"contract.converge_ok_svc_stopped: {svc_name} still stopped")
@@ -402,11 +412,9 @@ class Model:
             # is suspicious. But red(DepRed)→green with probe_ms=0 is fine — the
             # service was running, log output is still valid, dep just recovered.
             started = set(result.get('actions', {}).get('started', []))
-            restarted = set(result.get('actions', {}).get('restarted', []))
-            refreshed = started | restarted
             for pk, pi in snap.probes.items():
                 svc = probe_svc(pk)
-                if svc in refreshed or snap.is_inactive(svc) or pk in self.meta:
+                if svc in started or snap.is_inactive(svc) or pk in self.meta:
                     continue
                 prev_state = before.probes.get(pk, {}).get('state')
                 if prev_state != 'red' or pi['state'] != 'green':
@@ -426,11 +434,10 @@ class Model:
             if result.get('targets', {}).get(op_arg, {}).get('state') == 'green':
                 v.append(f"contract.converge_failed_but_green: {op_arg}")
 
-        # restart_on_fail=false must NOT be restarted
         if op_type == 'converge':
-            for svc_name in result.get('actions', {}).get('restarted', []):
-                if not self.services.get(svc_name, {}).get('restart_on_fail', True):
-                    v.append(f"contract.restart_on_fail_violated: {svc_name}")
+            actions = result.get('actions', {})
+            if actions.get('restarted') or actions.get('stopped'):
+                v.append(f"contract.converge_cycled_service: {actions}")
 
         # ── Start / Restart ──
         if op_type in ('start', 'restart') and result.get('result') == 'ok':
@@ -479,43 +486,21 @@ class Model:
 
     def check_ws(self, snap):
         v = []
-        # WS snapshot is eventually consistent — retry with fresh API+WS snapshots
-        ws = None
+        # The WS snapshot is eventually consistent: compare fresh API and WS
+        # snapshots, retrying a few times before reporting a mismatch.
+        differences = []
         for _ in range(3):
-            time.sleep(0.3)
-            snap = Snapshot()  # re-fetch API to avoid stale comparison
+            snap = Snapshot.capture()
             ws = ws_snapshot()
-            if ws:
-                # Quick check: any obvious mismatch?
-                mismatch = False
-                for sname in snap.services:
-                    ws_st = ws.get('services', {}).get(sname, {}).get('state')
-                    if ws_st and ws_st != snap.services[sname]:
-                        mismatch = True
-                        break
-                if not mismatch:
-                    break
-        if not ws:
-            return v
+            if ws is None:
+                return ['ws.unavailable: could not read the /api/ws snapshot']
+            differences = graph_differences(snap.graph(), flatten_snapshot(ws))
+            if not differences:
+                break
+            time.sleep(0.3)
 
-        # 7a. Service display state: WS must match API
-        for sname in snap.services:
-            ws_state = ws.get('services', {}).get(sname, {}).get('state')
-            if ws_state and ws_state != snap.services[sname]:
-                v.append(f"ws.svc_mismatch: {sname} api={snap.services[sname]} ws={ws_state}")
-
-        # 7b. Probe display state: WS must match API
-        for pk, pi in snap.probes.items():
-            svc, probe = pk.split('.', 1)
-            ws_ps = ws.get('services', {}).get(svc, {}).get('probes', {}).get(probe, {}).get('state')
-            if ws_ps and ws_ps != pi['state']:
-                v.append(f"ws.probe_mismatch: {pk} api={pi['state']} ws={ws_ps}")
-
-        # 7c. Target display state: WS must match API
-        for tname in snap.targets:
-            ws_ts = ws.get('targets', {}).get(tname, {}).get('state')
-            if ws_ts and ws_ts != snap.targets[tname]:
-                v.append(f"ws.target_mismatch: {tname} api={snap.targets[tname]} ws={ws_ts}")
+        # 7a-7c. Service, runtime, probe and target states: WS must match API
+        v.extend(f"ws.mismatch: {d}" for d in differences)
 
         # 7d. Stopped service → no green probes in WS (crashed/red can have mixed probes)
         for sname in snap.services:
@@ -541,15 +526,9 @@ class Model:
 
 
 def ws_snapshot():
-    """Get WS snapshot by connecting, reading the first message, and disconnecting."""
+    """The /api/ws snapshot, or None when the socket fails."""
     try:
-        import websocket
-        ws_url = BASE.replace('http', 'ws') + '/api/ws'
-        ws = websocket.create_connection(ws_url, timeout=5)
-        data = ws.recv()
-        ws.close()
-        import json
-        return json.loads(data)
+        return CLIENT.ws_snapshot()
     except Exception:
         return None
 

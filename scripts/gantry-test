@@ -1,0 +1,177 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["websocket-client>=1.8,<2"]
+# ///
+"""Run a local test under a Gantry target watch. Command output goes to stderr."""
+
+import argparse
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+import websocket
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        usage="%(prog)s TARGET [options] -- COMMAND [ARG ...]",
+        description="Watch an already running target while a local command runs. "
+        "The command's output streams to stderr. One JSON verdict goes to stdout.",
+    )
+    parser.add_argument("target")
+    parser.add_argument("--url", default=os.environ.get("GANTRY_URL", "http://localhost:9090"))
+    parser.add_argument("--timeout", type=int, default=60, metavar="SECONDS")
+    parser.add_argument("--expect", metavar="SERVICE.PROBE", help="wait for a fresh log match")
+    parser.add_argument("--contains", metavar="LITERAL", help="require this text in the expected match")
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    command = argv[split + 1:]
+    if not command:
+        parser.error("supply the local command after --")
+    if not 0 < args.timeout <= threading.TIMEOUT_MAX:
+        parser.error(f"--timeout must be between 1 and {int(threading.TIMEOUT_MAX)} seconds")
+    if args.contains is not None and (not args.expect or not args.contains):
+        parser.error("--contains requires --expect and a nonempty literal")
+    try:
+        url = urlsplit(args.url)
+    except ValueError as error:
+        parser.error(str(error))
+    schemes = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}
+    if url.scheme not in schemes or not url.netloc or url.query or url.fragment:
+        parser.error("--url must be a Gantry base URL, e.g. http://localhost:9090")
+    path = url.path.rstrip("/") + "/api/watch/target/" + quote(args.target, safe="")
+    params = {"timeout": args.timeout}
+    if args.expect is not None:
+        params["expect"] = args.expect
+    if args.contains is not None:
+        params["contains"] = args.contains
+    return args, urlunsplit((schemes[url.scheme], url.netloc, path, urlencode(params), "")), command
+
+
+def listen(ws, url, timeout, messages):
+    try:
+        ws.connect(url, timeout=timeout)
+        while True:
+            raw = ws.recv()
+            if not raw:
+                raise ValueError("watch closed before a verdict")
+            event = json.loads(raw)
+            if not isinstance(event, dict) or event.get("event") not in ("armed", "matched", "finished"):
+                raise ValueError("expected a watch event")
+            messages.put(event)
+            if event.get("event") == "finished":
+                return
+    except websocket.WebSocketTimeoutException:
+        messages.put({"event": "finished", "result": "timeout", "error": "watch deadline expired"})
+    except (OSError, ValueError, websocket.WebSocketException) as error:
+        messages.put({"event": "finished", "result": "failed", "error": str(error)})
+
+
+def command_status(process):
+    # Leave an exited leader waitable until cleanup. Its PID identifies our process group
+    # even when the test has exited and its asynchronous result is still outstanding.
+    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if status is None:
+        return None
+    return status.si_status if status.si_code == os.CLD_EXITED else 128 + status.si_status
+
+
+def command_failure(status, event, messages):
+    # The command can exit while a concrete health failure is already queued.
+    while event.get("event") != "finished" or event.get("result") not in ("failed", "timeout"):
+        try:
+            event = messages.get_nowait()
+        except queue.Empty:
+            event = {"result": "failed", "error": "command failed"}
+            break
+    return {**event, "command_exit": status}
+
+
+def stop_command(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+        until = time.monotonic() + 0.5
+        while command_status(process) is None and time.monotonic() < until:
+            time.sleep(0.02)
+        os.killpg(process.pid, signal.SIGKILL)  # Include any surviving descendants.
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run(args, url, command):
+    ws = websocket.WebSocket()
+    messages = queue.Queue()
+    deadline = time.monotonic() + args.timeout
+    child = None
+    interrupted = None
+    matched = False
+    finish_sent = False
+
+    def on_signal(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+    handlers = {sig: signal.signal(sig, on_signal) for sig in signals}
+    try:
+        threading.Thread(target=listen, args=(ws, url, args.timeout, messages), daemon=True).start()
+        while True:
+            remaining = max(0, deadline - time.monotonic())
+            if interrupted:
+                return 128 + interrupted, {"result": "failed", "error": signal.Signals(interrupted).name}
+            try:
+                event = messages.get(timeout=min(0.05, remaining))
+            except queue.Empty:
+                event = {}
+            status = command_status(child) if child else None
+            if status:
+                return status, command_failure(status, event, messages)
+            if interrupted:
+                continue
+            if time.monotonic() >= deadline and event.get("result") not in ("failed", "timeout"):
+                event = {"event": "finished", "result": "timeout", "error": "test deadline expired"}
+            kind = event.get("event")
+            if kind == "armed" and child is None:
+                child = subprocess.Popen(command, start_new_session=True, stdout=sys.stderr)
+            elif kind == "matched" and child and args.expect and event.get("probe") == args.expect:
+                matched = True
+            elif kind == "finished" and event.get("result") in ("ok", "failed", "timeout"):
+                if event["result"] == "ok" and not finish_sent:
+                    raise ValueError("watch reported success before finish")
+                if event["result"] == "timeout" and args.expect and not matched:
+                    event.setdefault("probe", args.expect)
+                return {"ok": 0, "failed": 1, "timeout": 124}[event["result"]], event
+            elif kind is not None or event:
+                raise ValueError("unexpected Gantry watch event")
+            if status == 0 and (not args.expect or matched) and not finish_sent:
+                ws.settimeout(max(0.001, deadline - time.monotonic()))
+                ws.send('{"action":"finish"}')
+                finish_sent = True
+    except FileNotFoundError as error:
+        return 127, {"result": "failed", "error": str(error)}
+    except PermissionError as error:
+        return 126, {"result": "failed", "error": str(error)}
+    except (OSError, ValueError, websocket.WebSocketException) as error:
+        return 1, {"result": "failed", "error": str(error)}
+    finally:
+        if child:
+            stop_command(child, interrupted or signal.SIGTERM)
+        ws.abort()
+        ws.shutdown()
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+
+
+if __name__ == "__main__":
+    options, address, argv = arguments(sys.argv[1:])
+    code, result = run(options, address, argv)
+    print(json.dumps({"target": options.target, **result}, separators=(",", ":")))
+    sys.exit(code)
