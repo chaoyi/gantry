@@ -33,47 +33,52 @@ pub struct VolumeConfig {
     pub driver: Option<String>,
 }
 
-/// A service definition from the CUE export.
-#[derive(Debug, Clone, Deserialize)]
+/// A service definition from the CUE export. It serializes as the Compose
+/// settings that pass through unchanged, in the order docker-compose.yml
+/// lists them; compose.rs adds the image or build.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDef {
-    pub container_name: String,
+    #[serde(skip_serializing)]
     pub image: ImageDef,
-    #[serde(default)]
-    pub env: IndexMap<String, String>,
-    #[serde(default)]
-    pub ports: Vec<String>,
-    #[serde(default)]
-    pub volumes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<Value>,
-    #[serde(default)]
+    pub container_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename(serialize = "environment"))]
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cap_add: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cap_drop: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privileged: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub labels: IndexMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_hosts: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_period: Option<String>,
-    #[serde(default)]
+    // gantry's own fields, not Compose's.
+    #[serde(default, skip_serializing)]
     pub files: Vec<FileDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub start_after: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub probes: IndexMap<String, ProbeEntryDef>,
 }
 

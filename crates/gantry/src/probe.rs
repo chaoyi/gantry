@@ -1,7 +1,7 @@
 pub mod log;
 pub mod tcp;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::{BackoffConfig, DefaultsConfig, ProbeConfig};
 use crate::docker::{ContainerRun, DockerClient};
@@ -29,11 +29,8 @@ pub struct ProbeAttempt {
 pub struct ProbeOutcome {
     pub result: ProbeResult,
     pub attempts: Vec<ProbeAttempt>,
-    /// Log lines that matched success/failure patterns (for UI display).
-    pub matched_lines: Vec<String>,
-    /// Service generation at probe dispatch time.
-    /// Used to discard stale results when the service has been restarted.
-    pub generation: u64,
+    /// The log line that decided a log probe (for UI display).
+    pub matched_line: Option<String>,
 }
 
 impl ProbeAttempt {
@@ -56,17 +53,17 @@ impl ProbeAttempt {
 }
 
 impl ProbeOutcome {
+    /// A result reached without a probe attempt to report.
     pub fn immediate(result: ProbeResult) -> Self {
         Self {
             result,
             attempts: Vec::new(),
-            matched_lines: Vec::new(),
-            generation: u64::MAX,
+            matched_line: None,
         }
     }
 
-    /// Create a single-attempt outcome from a ProbeResult.
-    pub fn single(result: ProbeResult, detail: &str) -> Self {
+    /// One attempt that decided `result`.
+    fn single(result: ProbeResult, detail: String, matched_line: Option<String>) -> Self {
         let (ok, ms, err) = match &result {
             ProbeResult::Ok { duration_ms } => (true, *duration_ms, None),
             ProbeResult::Failed { error, duration_ms } => {
@@ -74,53 +71,18 @@ impl ProbeOutcome {
             }
         };
         Self {
-            attempts: vec![ProbeAttempt::new(1, ok, ms, err, detail.to_string())],
+            attempts: vec![ProbeAttempt::new(1, ok, ms, err, detail)],
             result,
-            matched_lines: Vec::new(),
-            generation: u64::MAX,
+            matched_line,
         }
     }
-
-    pub fn with_matched_lines(mut self, lines: Vec<String>) -> Self {
-        self.matched_lines = lines;
-        self
-    }
 }
 
-/// Wait for readiness within the shared operation budget.
-pub async fn run_with_retry(
-    docker: &DockerClient,
-    service_name: &str,
-    run: &ContainerRun,
-    config: &ProbeConfig,
-    remaining: Duration,
-    defaults: &DefaultsConfig,
-) -> ProbeOutcome {
-    run_probe(docker, service_name, run, config, remaining, defaults, true).await
-}
-
-/// Read one current observation without waiting for new log records or retrying TCP.
-pub async fn run_single_attempt(
-    docker: &DockerClient,
-    service_name: &str,
-    run: &ContainerRun,
-    config: &ProbeConfig,
-    remaining: Duration,
-    defaults: &DefaultsConfig,
-) -> ProbeOutcome {
-    run_probe(
-        docker,
-        service_name,
-        run,
-        config,
-        remaining,
-        defaults,
-        false,
-    )
-    .await
-}
-
-async fn run_probe(
+/// Check one probe of `service_name`'s current `run` within the request's
+/// `remaining` time and the probe's own timeout. With `wait`, TCP retries
+/// and a log probe waits for a new line; without it, one current
+/// observation decides.
+pub async fn run_probe(
     docker: &DockerClient,
     service_name: &str,
     run: &ContainerRun,
@@ -134,44 +96,20 @@ async fn run_probe(
         ProbeConfig::Tcp { host, port, .. } => {
             let host = host.as_deref().unwrap_or(service_name);
             if wait {
-                return tcp::probe_tcp(host, *port, timeout, &defaults.probe_backoff).await;
+                tcp::probe_tcp(host, *port, timeout, &defaults.probe_backoff).await
+            } else {
+                tcp::probe_tcp_once(host, *port, timeout).await
             }
-            let start = Instant::now();
-            let connect = tokio::net::TcpStream::connect((host, *port));
-            let response = tokio::time::timeout(timeout.min(Duration::from_secs(5)), connect).await;
-            let duration_ms = start.elapsed().as_millis() as u64;
-            let result = match response {
-                Ok(Ok(_)) => ProbeResult::Ok { duration_ms },
-                Ok(Err(e)) => ProbeResult::Failed {
-                    error: e.to_string(),
-                    duration_ms,
-                },
-                Err(_) => ProbeResult::Failed {
-                    error: "timeout".into(),
-                    duration_ms,
-                },
-            };
-            ProbeOutcome::single(result, &format!("tcp :{port}"))
         }
         ProbeConfig::Log {
             success, failure, ..
         } => {
             let (result, matched) =
                 log::probe_log(docker, run, success, failure.as_deref(), timeout, wait).await;
-            ProbeOutcome::single(result, &format!("log \"{}\"", truncate(success, 40)))
-                .with_matched_lines(matched)
+            let shown = &success[..success.floor_char_boundary(40)];
+            ProbeOutcome::single(result, format!("log \"{shown}\""), matched)
         }
         ProbeConfig::Meta => ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 0 }),
-    }
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        // Find a char boundary at or before `max` to avoid panicking on multi-byte UTF-8
-        let end = s.floor_char_boundary(max);
-        &s[..end]
     }
 }
 

@@ -1,3 +1,5 @@
+// The demo setup: Postgres, Redis and two services built from one web app
+// template. `gantry-cue setups/demo` writes output/demo.
 package demo
 
 import (
@@ -7,18 +9,23 @@ import (
 	"github.com/chaoyi/gantry/samples/services/webapp"
 )
 
-// Shared infrastructure
+// Values used by more than one service. A let is not exported.
 let _db = postgres.#Postgres & {config: password: "devpass"}
 let _cache = redis.#Redis
 let _dbUrl = "postgres://db:\(_db.config.port)/app"
 let _redisUrl = "redis://cache:\(_cache.config.port)"
 let _env = "development"
-let _appPort = 8080
-let _workerPort = 8080
+// The shared routes file, rendered below, mounted into a service. Bind
+// mount paths are relative to the output directory.
 let _routes = "./shared/routes-\(_env).conf:/app/routes.conf:ro"
 
 gantry.#Setup & {
 	name: "demo"
+
+	// Each key is a service name. Probe refs without a dot, like "port",
+	// name the service's own probes; "db.ready" names another service's.
+	// gantry adds a "ready" probe to every service that does not define
+	// one, passing when all its probes that count toward readiness pass.
 	input: {
 		// Database files persist in a named volume across down and up.
 		db: _db & {volumes: ["pgdata:/var/lib/postgresql/data"]}
@@ -33,6 +40,8 @@ gantry.#Setup & {
 				redis_url:    _redisUrl
 				mounts: [_routes]
 			}
+			// Starts once both are ready; its http probe turns red when
+			// either does.
 			start_after: ["db.ready", "cache.ready"]
 			probes: http: depends_on: ["db.ready", "cache.ready"]
 		}
@@ -58,6 +67,7 @@ gantry.#Setup & {
 		}
 	}
 
+	// What converge can bring up, by name: POST /api/converge/target/<name>.
 	targets: {
 		infra: probes: ["db.ready", "cache.ready"]
 		integration: {
@@ -79,11 +89,13 @@ gantry.#Setup & {
 		template: true
 		context: {
 			env:         _env
-			app_port:    _appPort
-			worker_port: _workerPort
+			app_port:    input.app.config.port
+			worker_port: input.worker.config.port
 		}
 	}]
 
+	// Probe timeouts and retry backoff for every service; a probe can set
+	// its own timeout.
 	defaults: {
 		tcp_probe_timeout:  "10s"
 		log_probe_timeout:  "15s"

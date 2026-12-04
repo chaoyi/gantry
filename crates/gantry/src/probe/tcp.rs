@@ -17,7 +17,6 @@ pub async fn probe_tcp(
     backoff: &BackoffConfig,
 ) -> ProbeOutcome {
     let start = Instant::now();
-    let addr = format!("{host}:{port}");
     let detail = format!("tcp :{port}");
     let mut attempt = 0u32;
     let mut attempts = Vec::new();
@@ -31,9 +30,8 @@ pub async fn probe_tcp(
         attempt += 1;
 
         let elapsed_at_attempt = start.elapsed().as_millis() as u64;
-        let connect_timeout = remaining.min(Duration::from_secs(2));
-        match timeout(connect_timeout, TcpStream::connect(&addr)).await {
-            Ok(Ok(_stream)) => {
+        match connect(&address(host, port), remaining.min(Duration::from_secs(2))).await {
+            Ok(()) => {
                 let total_ms = start.elapsed().as_millis() as u64;
                 attempts.push(ProbeAttempt::new(
                     attempt,
@@ -47,28 +45,16 @@ pub async fn probe_tcp(
                         duration_ms: total_ms,
                     },
                     attempts,
-                    matched_lines: Vec::new(),
-                    generation: 0,
+                    matched_line: None,
                 };
             }
-            Ok(Err(e)) => {
-                attempts.push(ProbeAttempt::new(
-                    attempt,
-                    false,
-                    elapsed_at_attempt,
-                    Some(e.to_string()),
-                    detail.clone(),
-                ));
-            }
-            Err(_) => {
-                attempts.push(ProbeAttempt::new(
-                    attempt,
-                    false,
-                    elapsed_at_attempt,
-                    Some("timeout".into()),
-                    detail.clone(),
-                ));
-            }
+            Err(error) => attempts.push(ProbeAttempt::new(
+                attempt,
+                false,
+                elapsed_at_attempt,
+                Some(error),
+                detail.clone(),
+            )),
         }
 
         let remaining = deadline.saturating_sub(start.elapsed());
@@ -91,8 +77,34 @@ pub async fn probe_tcp(
             duration_ms: elapsed,
         },
         attempts,
-        matched_lines: Vec::new(),
-        generation: 0,
+        matched_line: None,
+    }
+}
+
+/// One connection attempt: a reprobe or a watch samples the port as it is.
+pub async fn probe_tcp_once(host: &str, port: u16, deadline: Duration) -> ProbeOutcome {
+    let start = Instant::now();
+    let connected = connect(&address(host, port), deadline.min(Duration::from_secs(5))).await;
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let result = match connected {
+        Ok(()) => ProbeResult::Ok { duration_ms },
+        Err(error) => ProbeResult::Failed { error, duration_ms },
+    };
+    ProbeOutcome::single(result, format!("tcp :{port}"), None)
+}
+
+/// `host:port` resolves a name and takes an IPv6 host with or without
+/// brackets; a `(host, port)` pair would refuse `[::1]`.
+fn address(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
+}
+
+/// Open and close one connection within `limit`.
+async fn connect(addr: &str, limit: Duration) -> Result<(), String> {
+    match timeout(limit, TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timeout".into()),
     }
 }
 
@@ -145,5 +157,25 @@ mod tests {
         };
         assert_eq!(error, &format!("tcp :{port} timed out after 3 attempts"));
         assert_eq!(outcome.attempts.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_host_is_reached_with_or_without_brackets_by_every_attempt() {
+        // Some build containers have no IPv6 loopback; there is nothing to check.
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        for host in ["::1", "[::1]"] {
+            let startup = probe_tcp(host, port, Duration::from_secs(1), &backoff(100)).await;
+            let once = probe_tcp_once(host, port, Duration::from_secs(1)).await;
+            for outcome in [startup, once] {
+                assert!(
+                    matches!(outcome.result, ProbeResult::Ok { .. }),
+                    "{host}: {:?}",
+                    outcome.result
+                );
+            }
+        }
     }
 }

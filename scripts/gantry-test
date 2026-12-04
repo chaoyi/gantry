@@ -6,6 +6,7 @@
 """Run a local test under a Gantry target watch. Command output goes to stderr."""
 
 import argparse
+import http.client
 import json
 import os
 import queue
@@ -14,7 +15,9 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 import websocket
 
@@ -22,12 +25,19 @@ import websocket
 def arguments(argv):
     parser = argparse.ArgumentParser(
         usage="%(prog)s TARGET [options] -- COMMAND [ARG ...]",
-        description="Watch an already running target while a local command runs. "
-        "The command's output streams to stderr. One JSON verdict goes to stdout.",
+        description="Watch a target while a local command runs. The command's output "
+        "streams to stderr. One JSON verdict goes to stdout.",
+        epilog="Exit status: 0 ok, 1 failed, 124 deadline expired, the command's own status "
+        "when it fails, 128+N after signal N.",
     )
-    parser.add_argument("target")
-    parser.add_argument("--url", default=os.environ.get("GANTRY_URL", "http://localhost:9090"))
-    parser.add_argument("--timeout", type=int, default=60, metavar="SECONDS")
+    parser.add_argument("target", help="the target to watch")
+    parser.add_argument("--url", default=os.environ.get("GANTRY_URL", "http://localhost:9090"),
+                        help="Gantry base URL (default $GANTRY_URL or http://localhost:9090)")
+    parser.add_argument("--timeout", type=int, default=60, metavar="SECONDS",
+                        help="deadline for the test, and separately for --converge (default 60)")
+    parser.add_argument("--converge", nargs="?", const="", metavar="TARGET",
+                        help="first wait for Gantry and converge TARGET (default: the watched target); "
+                        "without it the target must already be running")
     parser.add_argument("--expect", metavar="SERVICE.PROBE", help="wait for a fresh log match")
     parser.add_argument("--contains", metavar="LITERAL", help="require this text in the expected match")
     split = argv.index("--") if "--" in argv else len(argv)
@@ -43,16 +53,77 @@ def arguments(argv):
         url = urlsplit(args.url)
     except ValueError as error:
         parser.error(str(error))
-    schemes = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}
+    schemes = {"http": ("http", "ws"), "https": ("https", "wss"), "ws": ("http", "ws"), "wss": ("https", "wss")}
     if url.scheme not in schemes or not url.netloc or url.query or url.fragment:
         parser.error("--url must be a Gantry base URL, e.g. http://localhost:9090")
-    path = url.path.rstrip("/") + "/api/watch/target/" + quote(args.target, safe="")
+    http_scheme, ws_scheme = schemes[url.scheme]
+    base = url.path.rstrip("/") + "/api/"
     params = {"timeout": args.timeout}
+    if args.converge is not None:
+        args.converge = args.converge or args.target
+        path = base + "converge/target/" + quote(args.converge, safe="")
+        args.converge_url = urlunsplit((http_scheme, url.netloc, path, urlencode(params), ""))
     if args.expect is not None:
         params["expect"] = args.expect
     if args.contains is not None:
         params["contains"] = args.contains
-    return args, urlunsplit((schemes[url.scheme], url.netloc, path, urlencode(params), "")), command
+    path = base + "watch/target/" + quote(args.target, safe="")
+    return args, urlunsplit((ws_scheme, url.netloc, path, urlencode(params), "")), command
+
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+# Gantry is not listening yet: refused outright, or accepted by Docker's port proxy and dropped.
+NOT_LISTENING = (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected)
+
+
+class Interrupted(Exception):
+    pass
+
+
+def converge(target, url, timeout):
+    """Converge a target, waiting for a Gantry that is still starting.
+
+    Returns None when the target is green, otherwise the exit status and verdict."""
+    def on_signal(signum, _frame):
+        raise Interrupted(signum)
+
+    handlers = {sig: signal.signal(sig, on_signal) for sig in SIGNALS}
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                # Gantry bounds the operation by the same timeout; allow for its reply.
+                with urlopen(Request(url, method="POST"), timeout=timeout + 10) as response:
+                    reply = json.load(response)
+                break
+            except HTTPError as error:  # An unknown target, a running operation or a bad request.
+                with error:
+                    body = error.read()
+                try:
+                    message = json.loads(body)["error"]
+                except (ValueError, KeyError, TypeError):
+                    message = f"HTTP {error.code}"
+                return 1, {"result": "failed", "error": f"converge {target} refused: {message}"}
+            except (OSError, ValueError) as error:  # URLError is an OSError.
+                reason = getattr(error, "reason", error)
+                if not isinstance(reason, NOT_LISTENING):
+                    return 1, {"result": "failed", "error": f"converge {target}: {reason}"}
+                if time.monotonic() + 0.5 >= deadline:
+                    return 124, {"result": "timeout", "error": f"Gantry did not answer at {url}: {reason}"}
+                time.sleep(0.5)
+    except Interrupted as stop:
+        signum = stop.args[0]
+        return 128 + signum, {"result": "failed", "error": signal.Signals(signum).name}
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+    if not isinstance(reply, dict):
+        return 1, {"result": "failed", "error": f"converge {target}: unexpected reply", "converge": reply}
+    if reply.get("result") == "ok":
+        return None
+    cause = reply.get("error") or "not green: " + ", ".join(reply.get("not_green") or ["target"])
+    return 1, {"result": "failed", "error": f"converge {target} failed: {cause}", "converge": reply}
 
 
 def listen(ws, url, timeout, messages):
@@ -119,8 +190,7 @@ def run(args, url, command):
         nonlocal interrupted
         interrupted = signum
 
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
-    handlers = {sig: signal.signal(sig, on_signal) for sig in signals}
+    handlers = {sig: signal.signal(sig, on_signal) for sig in SIGNALS}
     try:
         threading.Thread(target=listen, args=(ws, url, args.timeout, messages), daemon=True).start()
         while True:
@@ -172,6 +242,7 @@ def run(args, url, command):
 
 if __name__ == "__main__":
     options, address, argv = arguments(sys.argv[1:])
-    code, result = run(options, address, argv)
+    refused = converge(options.converge, options.converge_url, options.timeout) if options.converge else None
+    code, result = refused or run(options, address, argv)
     print(json.dumps({"target": options.target, **result}, separators=(",", ":")))
     sys.exit(code)

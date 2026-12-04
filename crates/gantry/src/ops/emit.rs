@@ -9,8 +9,8 @@ use super::{
 use crate::api::AppState;
 use crate::events::Event;
 use crate::model::{
-    ProbeDisplayState, ProbeRef, ProbeState, RuntimeState, ServiceRuntime, ServiceState,
-    SvcDisplayState, TargetRuntime, TargetState, active_services,
+    ProbeDisplayState, ProbeRef, ProbeState, RuntimeState, ServiceRuntime, SvcDisplayState,
+    TargetRuntime, TargetState, active_services,
 };
 
 /// Emit probe events + probe_statuses for changes returned by graph propagation methods.
@@ -21,19 +21,14 @@ pub fn emit_propagated_changes(
     probe_statuses: &mut IndexMap<String, ProbeStatus>,
 ) {
     for (cr, new_state, prev) in changes {
-        let svc_state = services
+        let display_str = services
             .get(&cr.service)
-            .map(|s| s.state)
-            .unwrap_or(ServiceState::Stopped);
-        let probe_rt = services
-            .get(&cr.service)
-            .and_then(|s| s.probes.get(&cr.probe));
-        let display = if let Some(p) = probe_rt {
-            ProbeDisplayState::from_probe(p, svc_state)
-        } else {
-            ProbeDisplayState::Stopped
-        };
-        let display_str = display.as_str();
+            .and_then(|svc| {
+                let probe = svc.probes.get(&cr.probe)?;
+                Some(ProbeDisplayState::from_probe(probe, svc.state))
+            })
+            .unwrap_or(ProbeDisplayState::Stopped)
+            .as_str();
         // Emit when anything changed, including a probe whose service stopped:
         // the UI keeps the last probe color it was sent. Compare by reason
         // string to catch sub-state changes like Pending(ContainerStarted) →
@@ -49,14 +44,7 @@ pub fn emit_propagated_changes(
         }
         probe_statuses.insert(
             cr.to_string(),
-            ProbeStatus {
-                state: display_str.into(),
-                prev: prev.as_str().into(),
-                reason: new_state.reason(),
-                probe_ms: None,
-                error: None,
-                logs: None,
-            },
+            ProbeStatus::new(display_str, prev.as_str(), new_state.reason()),
         );
     }
 }
@@ -67,26 +55,22 @@ pub async fn emit_svc_display_states(state: &AppState) {
     let mut runtime = state.runtime.write().await;
     let RuntimeState { services, targets } = &mut *runtime;
     let active = active_services(services, targets);
-    let svc_names: Vec<String> = services.keys().cloned().collect();
-    for svc_name in &svc_names {
-        if let Some(svc) = services.get_mut(svc_name) {
-            let is_active = active.contains(svc_name.as_str());
-            let display = SvcDisplayState::from_service_active(svc, is_active);
-            let display_changed = svc.last_emitted_display != Some(display);
-            let runtime_changed = svc.last_emitted_runtime != Some(svc.state);
-            if display_changed || runtime_changed {
-                svc.last_emitted_display = Some(display);
-                svc.last_emitted_runtime = Some(svc.state);
-                let reason = compute_svc_reason(display, svc);
-                let svc_detail = compute_svc_detail(display, svc);
-                state.events.emit(Event::service_state(
-                    svc_name,
-                    svc.state,
-                    display.as_str(),
-                    reason,
-                    svc_detail,
-                ));
-            }
+    for (svc_name, svc) in services.iter_mut() {
+        let display = SvcDisplayState::from_service_active(svc, active.contains(svc_name));
+        let display_changed = svc.last_emitted_display != Some(display);
+        let runtime_changed = svc.last_emitted_runtime != Some(svc.state);
+        if display_changed || runtime_changed {
+            svc.last_emitted_display = Some(display);
+            svc.last_emitted_runtime = Some(svc.state);
+            let reason = compute_svc_reason(display, svc);
+            let svc_detail = compute_svc_detail(display, svc);
+            state.events.emit(Event::service_state(
+                svc_name,
+                svc.state,
+                display.as_str(),
+                reason,
+                svc_detail,
+            ));
         }
     }
 }

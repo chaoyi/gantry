@@ -39,12 +39,6 @@ impl From<serde_yaml::Error> for GantryError {
     }
 }
 
-impl From<serde_json::Error> for GantryError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Config(e.to_string())
-    }
-}
-
 impl From<std::io::Error> for GantryError {
     fn from(e: std::io::Error) -> Self {
         Self::Operation(e.to_string())

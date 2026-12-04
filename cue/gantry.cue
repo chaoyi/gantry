@@ -14,8 +14,13 @@ import "strings"
 // A probe timeout as gantry reads it: 100ms, 10s, 2m.
 #Duration: =~"^[0-9]+(ms|s|m)$"
 
+// A service: one container that gantry starts and probes. The Compose
+// fields pass through to docker-compose.yml as written.
 #Service: {
-	config?:            _ // Template parameters for reusable services; not emitted.
+	// Parameters of a reusable service definition, such as its port or a
+	// password, for its other fields to refer to. Not emitted.
+	config?:            _
+	// Defaults to <setup>-<service>.
 	container_name?:    string
 	image:              #Image
 	command?:           string | [...string]
@@ -23,8 +28,13 @@ import "strings"
 	user?:              string
 	working_dir?:       string
 	hostname?:          string
+	// The container's environment; Compose's `environment`.
 	env?:               {[string]: string}
-	ports?:             [...string] // Compose syntax: "5432" publishes on an ephemeral host port.
+	// Compose syntax: "5432" publishes on an ephemeral host port. gantry
+	// probes over the Compose network and needs none.
+	ports?:             [...string]
+	// Compose syntax. Relative host paths resolve from the output directory,
+	// so a file this service writes is at ./services/<service>/<dst>.
 	volumes?:           [...string]
 	cap_add?:           [...string]
 	cap_drop?:          [...string]
@@ -33,17 +43,27 @@ import "strings"
 	extra_hosts?:       [...string]
 	init?:              bool
 	stop_grace_period?: string // Compose duration, e.g. 1m30s.
+	// Copied or rendered into the service's output directory,
+	// services/<service>/, after its build context.
 	files?:             [...#File]
+	// Probes that must pass before gantry starts the container, such as
+	// "db.ready".
 	start_after?:       [...string]
+	// Health checks by name. gantry adds "ready", which passes when every
+	// probe that counts toward readiness passes, unless the service
+	// defines it; a defined "ready" must count toward readiness.
 	probes: {
 		[string]: #ProbeEntry
 		["ready"]: readiness?: true
 	}
 }
 
+// An image to pull, or a build from a directory.
 #Image: string | {build: #BuildDef}
 
 #BuildDef: {
+	// Relative to the module root. Copied to services/<service>/ without
+	// .cue files, template sources, .git or output/, and built from there.
 	context:    string
 	dockerfile: #InnerPath // Relative to context.
 }
@@ -51,11 +71,12 @@ import "strings"
 #ProbeEntry: {
 	probe:       #Probe
 	readiness?:  bool // Defaults to true. False leaves this probe available to explicit references.
-	depends_on?: [...string]
+	depends_on?: [...string] // Probes whose failure turns this one red too.
 }
 
 #Probe: #TcpProbe | #LogProbe | #MetaProbe
 
+// Passes when a TCP connection opens.
 #TcpProbe: {
 	type:     "tcp"
 	host?:    string // Defaults to the service name.
@@ -63,6 +84,8 @@ import "strings"
 	timeout?: #Duration
 }
 
+// The latest line of the container's current run that matches the success
+// or failure regex decides the result.
 #LogProbe: {
 	type:     "log"
 	success:  string
@@ -70,26 +93,33 @@ import "strings"
 	timeout?: #Duration
 }
 
+// Passes when its depends_on pass.
 #MetaProbe: {
 	type: "meta"
 }
 
+// A file or directory to copy, or a template to render.
 #File: {
+	// Relative to the module root. End it with / to copy a directory.
 	src:       string
+	// Relative to services/<service>/, or shared/ for a setup's files. It
+	// may use the context's variables, as in "config-{{ env }}.toml".
 	dst:       #InnerPath
-	template?: bool
+	template?: bool // Render src with Tera, https://keats.github.io/tera/.
 	context?:  {...} // Template variables.
 }
 
+// A set of probes that converge and reprobe can name.
 #Target: {
-	probes:      [...string]
-	depends_on?: [...string]
+	probes:      [...string] // As "service.probe".
+	depends_on?: [...string] // Targets this one builds on; it is green only while they are.
 }
 
+// Unset fields keep gantry's own defaults.
 #Defaults: {
 	tcp_probe_timeout?: #Duration
 	log_probe_timeout?: #Duration
-	probe_backoff?:     #Backoff
+	probe_backoff?:     #Backoff // Between a TCP probe's attempts while the port warms up.
 }
 
 #Backoff: {
@@ -98,6 +128,7 @@ import "strings"
 	multiplier?: number & >0
 }
 
+// A named volume; Compose's top-level volumes entry.
 #Volume: {
 	driver?: string
 }
@@ -115,9 +146,12 @@ import "strings"
 //   }
 
 #Setup: {
+	// The Compose project, the output directory output/<name> and the
+	// prefix of default container names.
 	name: #Name
-	// "gantry" is the supervisor's compose service.
+	// The services as written. "gantry" is the supervisor's compose service.
 	input: {[N=string]: #Service & {_service: N & #Name & !="gantry"}}
+	// The services with qualified refs: what gantry-cue reads.
 	services: (#Qualify & {_name_: name, "input": input}).output
 	targets?: {[string]: #Target}
 	defaults?: #Defaults
@@ -161,16 +195,11 @@ import "strings"
 	}
 }
 
-#QualifyRef: {
-	name: string
-	ref:  string
-	out:  string
-	if strings.Contains(ref, ".") {out: ref}
-	if !strings.Contains(ref, ".") {out: "\(name).\(ref)"}
-}
-
 #QualifyRefs: {
 	name: string
 	refs: [...string]
-	out: [for r in refs {(#QualifyRef & {"name": name, "ref": r}).out}]
+	out: [for r in refs {
+		if strings.Contains(r, ".") {r}
+		if !strings.Contains(r, ".") {"\(name).\(r)"}
+	}]
 }

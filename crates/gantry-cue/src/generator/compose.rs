@@ -3,124 +3,89 @@ use serde::Serialize;
 
 use crate::error::Result;
 
-use super::schema::{ImageDef, SetupJson, VolumeConfig};
+use super::schema::{ImageDef, ServiceDef, SetupJson, VolumeConfig};
 
 /// The compose service that runs the gantry supervisor.
 pub const SUPERVISOR: &str = "gantry";
 
 #[derive(Serialize)]
-struct ComposeFile {
-    services: IndexMap<String, ComposeService>,
+struct ComposeFile<'a> {
+    services: IndexMap<&'a str, ComposeService<'a>>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    volumes: IndexMap<String, VolumeConfig>,
-}
-
-#[derive(Default, Serialize)]
-struct ComposeService {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    build: Option<ComposeBuild>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entrypoint: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    container_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    working_dir: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hostname: Option<String>,
-    #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    environment: IndexMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    ports: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    volumes: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    cap_add: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    cap_drop: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    privileged: Option<bool>,
-    #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    labels: IndexMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    extra_hosts: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    init: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_grace_period: Option<String>,
+    volumes: &'a IndexMap<String, VolumeConfig>,
 }
 
 #[derive(Serialize)]
-struct ComposeBuild {
+#[serde(untagged)]
+enum ComposeService<'a> {
+    Supervisor(Supervisor),
+    Service(Service<'a>),
+}
+
+#[derive(Serialize)]
+struct Supervisor {
+    image: &'static str,
+    container_name: String,
+    ports: [&'static str; 1],
+    volumes: [&'static str; 2],
+}
+
+#[derive(Serialize)]
+struct Service<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<Build<'a>>,
+    /// Every other Compose setting passes through.
+    #[serde(flatten)]
+    settings: &'a ServiceDef,
+}
+
+#[derive(Serialize)]
+struct Build<'a> {
     context: String,
-    dockerfile: String,
+    dockerfile: &'a str,
 }
 
 /// Generate docker-compose.yml content from a SetupJson.
 pub fn generate_compose(setup: &SetupJson) -> Result<String> {
     let mut services = IndexMap::new();
 
-    services.insert(
-        SUPERVISOR.to_string(),
-        ComposeService {
-            image: Some("ghcr.io/chaoyi/gantry:latest".to_string()),
-            container_name: Some(format!("{}-{SUPERVISOR}", setup.name)),
-            // Gantry has no authentication: publish it to this machine only.
-            ports: vec!["127.0.0.1:9090:9090".to_string()],
-            volumes: vec![
-                "/var/run/docker.sock:/var/run/docker.sock".to_string(),
-                "./gantry.yaml:/etc/gantry/config.yaml:ro".to_string(),
-            ],
-            ..Default::default()
-        },
-    );
+    let supervisor = Supervisor {
+        image: "ghcr.io/chaoyi/gantry:latest",
+        container_name: format!("{}-{SUPERVISOR}", setup.name),
+        // Gantry has no authentication: publish it to this machine only.
+        ports: ["127.0.0.1:9090:9090"],
+        volumes: [
+            "/var/run/docker.sock:/var/run/docker.sock",
+            "./gantry.yaml:/etc/gantry/config.yaml:ro",
+        ],
+    };
+    services.insert(SUPERVISOR, ComposeService::Supervisor(supervisor));
 
     for (svc_name, svc_def) in &setup.services {
         let (image, build) = match &svc_def.image {
-            ImageDef::Prebuilt(img) => (Some(img.clone()), None),
+            ImageDef::Prebuilt(image) => (Some(image.as_str()), None),
             // The context is copied to services/<name>, Dockerfile included.
-            ImageDef::Build { build } => (
-                None,
-                Some(ComposeBuild {
+            ImageDef::Build { build } => {
+                let build = Build {
                     context: format!("./services/{svc_name}"),
-                    dockerfile: build.dockerfile.clone(),
-                }),
-            ),
+                    dockerfile: &build.dockerfile,
+                };
+                (None, Some(build))
+            }
         };
-
-        services.insert(
-            svc_name.clone(),
-            ComposeService {
-                image,
-                build,
-                command: svc_def.command.clone(),
-                entrypoint: svc_def.entrypoint.clone(),
-                container_name: Some(svc_def.container_name.clone()),
-                user: svc_def.user.clone(),
-                working_dir: svc_def.working_dir.clone(),
-                hostname: svc_def.hostname.clone(),
-                environment: svc_def.env.clone(),
-                ports: svc_def.ports.clone(),
-                volumes: svc_def.volumes.clone(),
-                cap_add: svc_def.cap_add.clone(),
-                cap_drop: svc_def.cap_drop.clone(),
-                privileged: svc_def.privileged,
-                labels: svc_def.labels.clone(),
-                extra_hosts: svc_def.extra_hosts.clone(),
-                init: svc_def.init,
-                stop_grace_period: svc_def.stop_grace_period.clone(),
-            },
-        );
+        let service = Service {
+            image,
+            build,
+            settings: svc_def,
+        };
+        services.insert(svc_name, ComposeService::Service(service));
     }
 
     let compose = ComposeFile {
         services,
-        volumes: setup.volumes.clone(),
+        volumes: &setup.volumes,
     };
     Ok(serde_yaml::to_string(&compose)?)
 }
@@ -223,12 +188,24 @@ mod tests {
         assert_eq!(volumes, json!({"pgdata": {"driver": "local"}, "cache": {}}));
     }
 
+    fn keys(service: &serde_yaml::Value) -> Vec<&str> {
+        let mapping = service.as_mapping().unwrap();
+        mapping.keys().filter_map(|k| k.as_str()).collect()
+    }
+
     #[test]
     fn optional_fields_omitted_when_unset() {
         let parsed = compose(fixture::json());
-        let db = parsed["services"]["db"].as_mapping().unwrap();
-        let keys: Vec<_> = db.keys().filter_map(|k| k.as_str()).collect();
-        assert_eq!(keys, ["image", "container_name", "environment"]);
+        let db = keys(&parsed["services"]["db"]);
+        assert_eq!(db, ["image", "container_name", "environment"]);
         assert!(parsed.get("volumes").is_none());
+    }
+
+    #[test]
+    fn gantry_fields_stay_out_of_compose() {
+        // The fixture's app sets files, start_after and probes.
+        let parsed = compose(fixture::json());
+        let app = keys(&parsed["services"]["app"]);
+        assert_eq!(app, ["build", "container_name", "environment", "ports"]);
     }
 }

@@ -1,6 +1,7 @@
 //! Dispatch of starts and checks, and the handling of their completions.
 
 use super::*;
+use crate::config::ProbeConfig;
 
 impl Request<'_> {
     pub(super) async fn dispatch(&mut self, tasks: &mut Tasks) {
@@ -11,6 +12,12 @@ impl Request<'_> {
             .filter(|(_, check)| **check == Check::Passed)
             .map(|(pr, _)| pr.clone())
             .collect();
+        // This request saw the probe pass, and it is still green.
+        let ready = |services: &IndexMap<String, ServiceRuntime>, probes: &[ProbeRef]| {
+            probes.iter().all(|dep| {
+                passed.contains(dep) && services[&dep.service].probes[&dep.probe].state.is_green()
+            })
+        };
         let mut runtime = state.runtime.write().await;
         let services = &mut runtime.services;
         for (name, service) in &mut self.services {
@@ -22,9 +29,7 @@ impl Request<'_> {
                 continue;
             };
             let svc = &services[name];
-            if !svc.start_after.iter().all(|dep| {
-                passed.contains(dep) && services[&dep.service].probes[&dep.probe].state.is_green()
-            }) {
+            if !ready(services, &svc.start_after) {
                 continue;
             }
             // Pin the exact container, including a created one with no StartedAt.
@@ -45,46 +50,9 @@ impl Request<'_> {
             let state = Arc::clone(state);
             tasks.push(
                 async move {
-                    let result = async {
-                        // Check the relevant runs again before the Docker mutation;
-                        // a delayed event must not let stale gate evidence start a dependent.
-                        let mut inspections = FuturesUnordered::new();
-                        for dep in gate_generations.keys().chain(std::iter::once(&name)) {
-                            inspections.push(refresh_service(&state, dep));
-                        }
-                        while let Some(result) = inspections.next().await {
-                            result?;
-                        }
-                        {
-                            let runtime = state.runtime.read().await;
-                            let current = &runtime.services;
-                            let svc = &current[&name];
-                            if svc.state == ServiceState::Running
-                                || before != svc.generation
-                                || svc.container_id() != Some(&container)
-                            {
-                                return Err(GantryError::Operation(changed_run(&name, svc)));
-                            }
-                            for gate in &gates {
-                                let dep = &current[&gate.service];
-                                if dep.generation != gate_generations[&gate.service]
-                                    || dep.state != ServiceState::Running
-                                {
-                                    return Err(GantryError::Operation(changed_run(
-                                        &gate.service,
-                                        dep,
-                                    )));
-                                }
-                                if !dep.probes[&gate.probe].state.is_green() {
-                                    return Err(GantryError::Operation(format!(
-                                        "start_after {gate} no longer green"
-                                    )));
-                                }
-                            }
-                        }
-                        state.docker.start_container(&container).await
-                    }
-                    .await;
+                    let result =
+                        start_gated(&state, &name, &container, before, &gates, &gate_generations)
+                            .await;
                     Completion::Started(name, result)
                 }
                 .boxed(),
@@ -98,9 +66,7 @@ impl Request<'_> {
                 continue;
             };
             let probe = &services[&pr.service].probes[&pr.probe];
-            if !probe.depends_on.iter().all(|dep| {
-                passed.contains(dep) && services[&dep.service].probes[&dep.probe].state.is_green()
-            }) {
+            if !ready(services, &probe.depends_on) {
                 continue;
             }
             let config = probe.probe_config.clone();
@@ -116,48 +82,14 @@ impl Request<'_> {
                 &mut self.statuses,
             );
             let deadline = self.deadline;
-            let mode = self.mode;
+            // A start waits for readiness; a check samples once.
+            let wait = self.mode == Mode::Start;
             let state = Arc::clone(state);
             tasks.push(
                 async move {
-                    let remaining = deadline.saturating_duration_since(Deadline::now());
-                    let mut outcome = if config.is_meta() {
-                        ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 0 })
-                    } else if mode == Mode::Check {
-                        crate::probe::run_single_attempt(
-                            &state.docker,
-                            &pr.service,
-                            &run,
-                            &config,
-                            remaining,
-                            &state.config.defaults,
-                        )
-                        .await
-                    } else {
-                        crate::probe::run_with_retry(
-                            &state.docker,
-                            &pr.service,
-                            &run,
-                            &config,
-                            remaining,
-                            &state.config.defaults,
-                        )
-                        .await
-                    };
-                    outcome.generation = generation;
-                    let result = match refresh_service(&state, &pr.service).await {
-                        Ok((ServiceState::Running, Some(current), actual))
-                            if actual == generation && current == run =>
-                        {
-                            Ok(outcome)
-                        }
-                        Ok(_) => Err(GantryError::Operation(changed_run(
-                            &pr.service,
-                            &state.runtime.read().await.services[&pr.service],
-                        ))),
-                        Err(e) => Err(e),
-                    };
-                    Completion::Checked(pr, result)
+                    let result =
+                        check_run(&state, &pr, &config, &run, generation, deadline, wait).await;
+                    Completion::Checked(pr, generation, result)
                 }
                 .boxed(),
             );
@@ -230,10 +162,15 @@ impl Request<'_> {
                     }
                 }
             }
-            Completion::Checked(pr, Ok(outcome)) => {
-                let passed =
-                    crate::ops::apply_probe_result(self.state, &pr, &outcome, &mut self.statuses)
-                        .await;
+            Completion::Checked(pr, generation, Ok(outcome)) => {
+                let passed = crate::ops::apply_probe_result(
+                    self.state,
+                    &pr,
+                    generation,
+                    &outcome,
+                    &mut self.statuses,
+                )
+                .await;
                 if !passed {
                     let why = match outcome.result {
                         ProbeResult::Failed { error, .. } => error,
@@ -245,17 +182,20 @@ impl Request<'_> {
                 self.checks[&pr] = Check::Passed;
                 crate::ops::emit_svc_display_states(self.state).await;
             }
-            Completion::Checked(pr, Err(e)) => {
+            Completion::Checked(pr, generation, Err(e)) => {
                 let reason = format!("could not verify run for {pr}: {e}");
-                if let Check::Checking(generation) = self.checks[&pr] {
-                    let mut failure = ProbeOutcome::immediate(ProbeResult::Failed {
-                        error: reason.clone(),
-                        duration_ms: 0,
-                    });
-                    failure.generation = generation;
-                    crate::ops::apply_probe_result(self.state, &pr, &failure, &mut self.statuses)
-                        .await;
-                }
+                let failure = ProbeOutcome::immediate(ProbeResult::Failed {
+                    error: reason.clone(),
+                    duration_ms: 0,
+                });
+                crate::ops::apply_probe_result(
+                    self.state,
+                    &pr,
+                    generation,
+                    &failure,
+                    &mut self.statuses,
+                )
+                .await;
                 self.checks[&pr] = Check::Failed(reason.clone());
                 self.services
                     .insert(pr.service, Service::Unavailable(reason.clone()));
@@ -283,12 +223,7 @@ impl Request<'_> {
                         ..
                     }
             ) {
-                let gates = self.state.config.services[name]
-                    .start_after
-                    .iter()
-                    .map(|key| ProbeRef::parse(key).unwrap())
-                    .collect();
-                for pr in self.state.graph.health_closure(gates) {
+                for pr in self.state.graph.health_closure(self.start_gates(name)) {
                     services.insert(pr.service.clone());
                     required.insert(pr);
                 }
@@ -304,5 +239,86 @@ impl Request<'_> {
                 *stage = Service::Released;
             }
         }
+    }
+}
+
+/// Start the pinned `container` if it is still the stopped run the request
+/// saw and each gate is still the green run that released it. Docker is
+/// asked again first: a delayed event must not let stale gate evidence
+/// start a dependent.
+async fn start_gated(
+    state: &AppState,
+    name: &str,
+    container: &str,
+    generation: u64,
+    gates: &[ProbeRef],
+    gate_generations: &IndexMap<String, u64>,
+) -> Result<()> {
+    let mut inspections = FuturesUnordered::new();
+    for service in gate_generations.keys().map(String::as_str).chain([name]) {
+        inspections.push(refresh_service(state, service));
+    }
+    while let Some(result) = inspections.next().await {
+        result?;
+    }
+    {
+        let runtime = state.runtime.read().await;
+        let current = &runtime.services;
+        let svc = &current[name];
+        if svc.state == ServiceState::Running
+            || generation != svc.generation
+            || svc.container_id() != Some(container)
+        {
+            return Err(GantryError::Operation(changed_run(name, svc)));
+        }
+        for gate in gates {
+            let dep = &current[&gate.service];
+            if dep.generation != gate_generations[&gate.service]
+                || dep.state != ServiceState::Running
+            {
+                return Err(GantryError::Operation(changed_run(&gate.service, dep)));
+            }
+            if !dep.probes[&gate.probe].state.is_green() {
+                return Err(GantryError::Operation(format!(
+                    "start_after {gate} no longer green"
+                )));
+            }
+        }
+    }
+    state.docker.start_container(container).await
+}
+
+/// Check `pr` on `run`, then confirm that its service still has that run.
+async fn check_run(
+    state: &AppState,
+    pr: &ProbeRef,
+    config: &ProbeConfig,
+    run: &ContainerRun,
+    generation: u64,
+    deadline: Deadline,
+    wait: bool,
+) -> Result<ProbeOutcome> {
+    let remaining = deadline.saturating_duration_since(Deadline::now());
+    let defaults = &state.config.defaults;
+    let outcome = crate::probe::run_probe(
+        &state.docker,
+        &pr.service,
+        run,
+        config,
+        remaining,
+        defaults,
+        wait,
+    )
+    .await;
+    match refresh_service(state, &pr.service).await? {
+        (ServiceState::Running, Some(current), actual)
+            if actual == generation && current == *run =>
+        {
+            Ok(outcome)
+        }
+        _ => Err(GantryError::Operation(changed_run(
+            &pr.service,
+            &state.runtime.read().await.services[&pr.service],
+        ))),
     }
 }

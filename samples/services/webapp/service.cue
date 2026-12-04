@@ -6,6 +6,8 @@ import (
 	"github.com/chaoyi/gantry"
 )
 
+// A service built from this directory, usable more than once in a setup:
+// each use renders its own config file and mounts it.
 #WebApp: gantry.#Service & {
 	config: {
 		// The service's key in the setup. Its rendered files land in
@@ -22,6 +24,7 @@ import (
 
 	let configFile = "config-\(config.env).toml"
 
+	// Copied with its Dockerfile to services/<service>/ and built there.
 	image: build: {
 		context:    "services/webapp"
 		dockerfile: "Dockerfile"
@@ -37,11 +40,13 @@ import (
 		}
 	}
 
+	// The rendered config is mounted from the service's output directory.
 	volumes: list.Concat([
 		["./services/\(config.service)/\(configFile):/app/\(configFile):ro"],
 		config.mounts,
 	])
 
+	// Rendered with Tera into services/<service>/; dst is a template too.
 	files: [{
 		src:      "services/webapp/config.toml.tmpl"
 		dst:      "config-{{ env }}.toml"

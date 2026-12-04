@@ -11,6 +11,7 @@ import queue
 import runpy
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -25,11 +26,31 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'gantry-test'
 
 
 @contextmanager
-def watch_server(scenario):
+def watch_server(scenario, converge=(), requests=None):
+    """Answer one POST per (status, body) in `converge`, then serve one watch unless scenario is None.
+
+    A None body closes the connection unanswered, as Docker's port proxy does before the
+    server behind it listens. Each request line is appended to `requests` when given."""
     errors = []
+    replies = list(converge)
+    requests = [] if requests is None else requests
 
     class Peer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(f'POST {self.path}')
+            status, body = replies.pop(0)
+            if body is None:
+                self.close_connection = True
+                return
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self):
+            requests.append(f'GET {urlsplit(self.path).path}')
             try:
                 key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
                 self.send_response_only(101)
@@ -52,9 +73,13 @@ def watch_server(scenario):
             except Exception as error:
                 errors.append(error)
 
+    def serve(server):
+        for _ in range(len(replies) + (scenario is not None)):
+            server.handle_request()
+
     with HTTPServer(('127.0.0.1', 0), Peer) as server:
         server.timeout = 4
-        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread = threading.Thread(target=serve, args=(server,), daemon=True)
         thread.start()
         try:
             yield f'http://127.0.0.1:{server.server_port}'
@@ -243,6 +268,68 @@ def test_failed_baseline_does_not_run_command(tmp_path):
     assert not marker.exists()
 
 
+CONVERGED = {'result': 'ok', 'duration_ms': 5, 'actions': {}, 'probes': {}, 'targets': {}}
+
+
+@pytest.mark.parametrize('named', [[], ['workers']], ids=['watched', 'named'])
+def test_converge_waits_for_gantry_then_watches(named):
+    """--converge retries a connection dropped unanswered, converges a target, then watches."""
+    requests = []
+
+    def scenario(_path, send, ws):
+        send('armed')
+        assert json.loads(ws.recv()) == {'action': 'finish'}
+        send('finished', result='ok')
+
+    with watch_server(scenario, converge=[(200, None), (200, CONVERGED)], requests=requests) as url:
+        result = run_client(url, ['--converge', *named], 'pass')
+    assert result.returncode == 0, result
+    assert json.loads(result.stdout) == {'target': 'test job', 'event': 'finished', 'result': 'ok'}
+    converge = f"POST /api/converge/target/{'workers' if named else 'test%20job'}?timeout=4"
+    assert requests == [converge, converge, 'GET /api/watch/target/test%20job'], requests
+
+
+@pytest.mark.parametrize(('reply', 'error'), [
+    ((200, {**CONVERGED, 'result': 'failed', 'error': 'probe db.port failed', 'not_green': ['db']}),
+     'converge test job failed: probe db.port failed'),
+    ((200, {**CONVERGED, 'result': 'failed', 'error': '', 'not_green': ['db', 'app']}),
+     'converge test job failed: not green: db, app'),
+    ((409, {'error': 'operation in progress'}), 'converge test job refused: operation in progress'),
+    ((404, {'error': 'unknown target'}), 'converge test job refused: unknown target'),
+], ids=['failed', 'not-green', 'busy', 'unknown'])
+def test_a_target_that_does_not_converge_runs_no_command(tmp_path, reply, error):
+    marker = tmp_path / 'unexpected'
+    with watch_server(None, converge=[reply]) as url:
+        result = run_client(url, ['--converge'], 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()',
+                            marker)
+    assert result.returncode == 1, result
+    verdict = json.loads(result.stdout)
+    assert verdict['result'] == 'failed' and verdict['error'] == error, verdict
+    assert verdict.get('converge') == (reply[1] if reply[0] == 200 else None), verdict
+    assert not marker.exists()
+
+
+def test_converge_gives_up_on_a_gantry_that_never_listens():
+    started = time.monotonic()
+    result = run_client(UNUSED_URL[1], ['--converge'], 'pass', timeout=1)
+    assert result.returncode == 124, result
+    verdict = json.loads(result.stdout)
+    assert verdict['result'] == 'timeout' and 'did not answer' in verdict['error'], verdict
+    assert time.monotonic() - started < 3
+
+
+def test_an_interrupted_converge_reports_the_signal():
+    with socket.socket() as listener:  # Accepts connections but never answers.
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        runner = start_runner(f'http://127.0.0.1:{listener.getsockname()[1]}', ['--converge'], ['true'])
+        assert select.select([listener], [], [], 4)[0], 'the runner never connected'
+        runner.send_signal(signal.SIGTERM)
+        result = finish_runner(runner)
+    assert result.returncode == 143, result
+    assert json.loads(result.stdout) == {'target': 'test job', 'result': 'failed', 'error': 'SIGTERM'}
+
+
 def test_command_success_with_no_expected_event_times_out():
     closed = threading.Event()
 
@@ -306,6 +393,7 @@ def test_command_that_cannot_start(tmp_path, program, status):
     assert result.returncode == status, result
     verdict = json.loads(result.stdout)
     assert verdict['result'] == 'failed' and str(path) in verdict['error'], verdict
+
 
 
 UNUSED_URL = ['--url', 'http://127.0.0.1:9']  # Nothing listens; validation must fail before connecting.

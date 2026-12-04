@@ -51,15 +51,13 @@ pub async fn refresh_service(
 
         let mut changes = match svc.state {
             ServiceState::Running => reset_started_probes(&state.graph, svc_name, services),
-            ServiceState::Stopped => mark_all_probes_red(svc_name, svc, || RedReason::Stopped),
-            ServiceState::Crashed => {
-                mark_all_probes_red(svc_name, svc, || RedReason::ContainerDied)
-            }
+            ServiceState::Stopped => mark_all_probes_red(svc, RedReason::Stopped),
+            ServiceState::Crashed => mark_all_probes_red(svc, RedReason::ContainerDied),
         };
         let recovered: Vec<_> = changes
             .iter()
             .filter(|(_, now, prev)| now.is_pending() && prev.is_red())
-            .map(|(probe, _, _)| probe.to_string())
+            .map(|(probe, _, _)| probe.clone())
             .collect();
         changes.extend(propagate_all_pending(&state.graph, svc_name, services));
         for probe in recovered {
@@ -84,16 +82,15 @@ fn reset_started_probes(
     services: &mut IndexMap<String, ServiceRuntime>,
 ) -> Vec<(ProbeRef, ProbeState, ProbeState)> {
     let mut changes = Vec::new();
-    for key in graph.probe_topo_order() {
-        let pr = ProbeRef::parse(key).unwrap();
+    for pr in graph.probe_topo_order() {
         if pr.service != svc_name {
             continue;
         }
-        let next = initial_probe_state(&pr, services, PendingReason::ContainerStarted);
+        let next = initial_probe_state(pr, services, PendingReason::ContainerStarted);
         let probe = &mut services[svc_name].probes[&pr.probe];
         if next.reason() != probe.state.reason() {
             let prev = std::mem::replace(&mut probe.state, next.clone());
-            changes.push((pr, next, prev));
+            changes.push((pr.clone(), next, prev));
         }
     }
     changes

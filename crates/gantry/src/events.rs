@@ -5,7 +5,8 @@ use chrono::Utc;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::model::{ProbeRef, ProbeState, ServiceState, TargetState};
+use crate::model::{PendingReason, ProbeRef, ProbeState, RedReason, ServiceState, TargetState};
+use crate::probe::ProbeAttempt;
 
 // ── Raw event (internal) ──────────────────────────────────────────────
 
@@ -29,13 +30,14 @@ pub enum Event {
     },
     ProbeResult {
         probe: String,
-        result: String,
-        duration_ms: Option<u64>,
+        result: &'static str,
+        duration_ms: u64,
         attempt: u32,
         error: Option<String>,
-        matched_lines: Vec<String>,
+        /// The log line that decided the check, on its last attempt.
+        matched_line: Option<String>,
         /// Probe type detail, e.g. "tcp :8080" or "log \"ready\""
-        probe_detail: Option<String>,
+        probe_detail: String,
         ts: i64,
     },
     TargetState {
@@ -126,44 +128,20 @@ impl Event {
         }
     }
 
-    pub fn probe_result(
+    pub fn probe_attempt(
         probe: &ProbeRef,
-        ok: bool,
-        duration_ms: Option<u64>,
-        attempt: u32,
-        error: Option<String>,
-        ts: i64,
+        attempt: &ProbeAttempt,
+        matched_line: Option<String>,
     ) -> Self {
         Self::ProbeResult {
             probe: probe.to_string(),
-            result: if ok { "ok".into() } else { "fail".into() },
-            duration_ms,
-            attempt,
-            error,
-            matched_lines: Vec::new(),
-            probe_detail: None,
-            ts,
-        }
-    }
-
-    pub fn probe_result_with_lines(
-        probe: &ProbeRef,
-        ok: bool,
-        duration_ms: Option<u64>,
-        attempt: u32,
-        error: Option<String>,
-        matched_lines: Vec<String>,
-        ts: i64,
-    ) -> Self {
-        Self::ProbeResult {
-            probe: probe.to_string(),
-            result: if ok { "ok".into() } else { "fail".into() },
-            duration_ms,
-            attempt,
-            error,
-            matched_lines,
-            probe_detail: None,
-            ts,
+            result: if attempt.ok { "ok" } else { "fail" },
+            duration_ms: attempt.elapsed_ms,
+            attempt: attempt.attempt,
+            error: attempt.error.clone(),
+            matched_line,
+            probe_detail: attempt.detail.clone(),
+            ts: attempt.ts,
         }
     }
 
@@ -229,33 +207,22 @@ impl Event {
             // Probe attempts are debug; pending states are debug except Reprobing
             Self::ProbeResult { .. }
             | Self::ProbeStateChange {
-                state: ProbeState::Pending(crate::model::PendingReason::DepRecovered { .. }),
-                ..
-            }
-            | Self::ProbeStateChange {
-                state: ProbeState::Pending(crate::model::PendingReason::DepNotReady { .. }),
-                ..
-            }
-            | Self::ProbeStateChange {
-                state: ProbeState::Pending(crate::model::PendingReason::ContainerStarted),
-                ..
-            }
-            | Self::ProbeStateChange {
-                state: ProbeState::Pending(crate::model::PendingReason::Unchecked),
+                state:
+                    ProbeState::Pending(
+                        PendingReason::DepRecovered { .. }
+                        | PendingReason::DepNotReady { .. }
+                        | PendingReason::ContainerStarted
+                        | PendingReason::Unchecked,
+                    ),
                 ..
             } => "debug",
             // DepRed and Stopped propagation is debug — SVC event tells the story.
             // Still emitted (UI needs probe state for edge colors) but hidden in terminal log.
             Self::ProbeStateChange {
-                state: ProbeState::Red(crate::model::RedReason::DepRed { .. }),
-                ..
-            }
-            | Self::ProbeStateChange {
-                state: ProbeState::Red(crate::model::RedReason::Stopped),
-                ..
-            }
-            | Self::ProbeStateChange {
-                state: ProbeState::Red(crate::model::RedReason::ContainerDied),
+                state:
+                    ProbeState::Red(
+                        RedReason::DepRed { .. } | RedReason::Stopped | RedReason::ContainerDied,
+                    ),
                 ..
             } => "debug",
             _ => "info",
@@ -327,13 +294,7 @@ impl Event {
                 duration_ms,
                 attempt,
                 ..
-            } => {
-                let dur = match duration_ms {
-                    None => String::new(),
-                    Some(d) => format!(" {d}ms"),
-                };
-                format!("[{probe}] {result}: #{attempt}{dur}")
-            }
+            } => format!("[{probe}] {result}: #{attempt} {duration_ms}ms"),
             // TGT: [entity] state: reason (reason computed at emission time)
             Self::TargetState {
                 target,
@@ -367,14 +328,13 @@ impl Event {
             // ATT: probe type, error, matched lines
             Self::ProbeResult {
                 error,
-                matched_lines,
+                matched_line,
                 probe_detail,
                 ..
             } => {
-                let mut lines = Vec::new();
-                lines.extend(probe_detail.iter().cloned());
-                lines.extend(error.iter().cloned());
-                lines.extend(matched_lines.iter().cloned());
+                let mut lines = vec![probe_detail.clone()];
+                lines.extend(error.clone());
+                lines.extend(matched_line.clone());
                 lines
             }
             // SVC: detail from probe/dep info
@@ -582,7 +542,13 @@ impl EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ProbeRef;
+    use crate::model::ProbeFailure;
+
+    /// A first successful attempt at db.port.
+    fn port_attempt(ms: u64) -> Event {
+        let attempt = ProbeAttempt::new(1, true, ms, None, "tcp :5432".into());
+        Event::probe_attempt(&ProbeRef::new("db", "port"), &attempt, None)
+    }
 
     #[test]
     fn event_categories() {
@@ -592,12 +558,12 @@ mod tests {
         let probe = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
             ProbeState::Green,
-            ProbeState::Red(crate::model::RedReason::Stopped),
+            ProbeState::Red(RedReason::Stopped),
             "green",
         );
         assert_eq!(probe.to_ws_event().category, "probe_state");
 
-        let result = Event::probe_result(&ProbeRef::new("db", "port"), true, Some(10), 1, None, 0);
+        let result = port_attempt(10);
         assert_eq!(result.to_ws_event().category, "probe");
 
         let target = Event::target_state("full", TargetState::Green, None, None, vec![]);
@@ -610,13 +576,13 @@ mod tests {
     #[test]
     fn event_levels() {
         // Probe results are debug
-        let result = Event::probe_result(&ProbeRef::new("db", "port"), true, Some(10), 1, None, 0);
+        let result = port_attempt(10);
         assert_eq!(result.to_ws_event().level, "debug");
 
         // Reprobing is info (visible to UI for pulsing state)
         let reprobing = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
-            ProbeState::Pending(crate::model::PendingReason::Reprobing),
+            ProbeState::Pending(PendingReason::Reprobing),
             ProbeState::Green,
             "probing",
         );
@@ -625,10 +591,10 @@ mod tests {
         // Other pending states are debug
         let dep_recovered = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
-            ProbeState::Pending(crate::model::PendingReason::DepRecovered {
+            ProbeState::Pending(PendingReason::DepRecovered {
                 dep: ProbeRef::new("redis", "port"),
             }),
-            ProbeState::Red(crate::model::RedReason::Stopped),
+            ProbeState::Red(RedReason::Stopped),
             "pending",
         );
         assert_eq!(dep_recovered.to_ws_event().level, "debug");
@@ -637,7 +603,7 @@ mod tests {
         let green = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
             ProbeState::Green,
-            ProbeState::Pending(crate::model::PendingReason::Reprobing),
+            ProbeState::Pending(PendingReason::Reprobing),
             "green",
         );
         assert_eq!(green.to_ws_event().level, "info");
@@ -652,7 +618,7 @@ mod tests {
         let probe = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
             ProbeState::Green,
-            ProbeState::Red(crate::model::RedReason::Stopped),
+            ProbeState::Red(RedReason::Stopped),
             "green",
         );
         let ws = probe.to_ws_event();
@@ -693,7 +659,7 @@ mod tests {
         let e = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
             ProbeState::Green,
-            ProbeState::Pending(crate::model::PendingReason::Reprobing),
+            ProbeState::Pending(PendingReason::Reprobing),
             "green",
         );
         assert_eq!(e.to_ws_event().summary, "[db.port] green");
@@ -703,12 +669,10 @@ mod tests {
     fn summary_probe_red_failed() {
         let e = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
-            ProbeState::Red(crate::model::RedReason::ProbeFailed(
-                crate::model::ProbeFailure {
-                    error: "conn refused".into(),
-                    duration_ms: 120,
-                },
-            )),
+            ProbeState::Red(RedReason::ProbeFailed(ProbeFailure {
+                error: "conn refused".into(),
+                duration_ms: 120,
+            })),
             ProbeState::Green,
             "red",
         );
@@ -721,7 +685,7 @@ mod tests {
     fn summary_probe_pending() {
         let e = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
-            ProbeState::Pending(crate::model::PendingReason::Reprobing),
+            ProbeState::Pending(PendingReason::Reprobing),
             ProbeState::Green,
             "probing",
         );
@@ -813,7 +777,7 @@ mod tests {
 
     #[test]
     fn summary_probe_result() {
-        let e = Event::probe_result(&ProbeRef::new("db", "port"), true, Some(5), 1, None, 0);
+        let e = port_attempt(5);
         assert_eq!(e.to_ws_event().summary, "[db.port] ok: #1 5ms");
     }
 
@@ -825,7 +789,7 @@ mod tests {
         let e = Event::probe_state_change(
             &ProbeRef::new("db", "port"),
             ProbeState::Green,
-            ProbeState::Red(crate::model::RedReason::Stopped),
+            ProbeState::Red(RedReason::Stopped),
             "green",
         );
         assert!(e.to_ws_event().detail.is_empty());
@@ -836,7 +800,7 @@ mod tests {
         // Red(DepRed) detail has the dep entity name
         let e = Event::probe_state_change(
             &ProbeRef::new("db", "ready"),
-            ProbeState::Red(crate::model::RedReason::DepRed {
+            ProbeState::Red(RedReason::DepRed {
                 dep: ProbeRef::new("db", "port"),
             }),
             ProbeState::Green,

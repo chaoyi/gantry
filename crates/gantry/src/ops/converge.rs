@@ -84,7 +84,8 @@ enum Check {
 enum Completion {
     Started(String, Result<()>),
     InspectedStart(String, Result<Observation>),
-    Checked(ProbeRef, Result<ProbeOutcome>),
+    /// A check dispatched for this generation of its service.
+    Checked(ProbeRef, u64, Result<ProbeOutcome>),
 }
 
 type Tasks = Vec<BoxFuture<'static, Completion>>;
@@ -230,6 +231,14 @@ impl<'a> Request<'a> {
             .collect()
     }
 
+    fn start_gates(&self, name: &str) -> Vec<ProbeRef> {
+        let gates = &self.state.config.services[name].start_after;
+        gates
+            .iter()
+            .map(|key| ProbeRef::parse(key).unwrap())
+            .collect()
+    }
+
     fn may_start(&self, name: &str) -> bool {
         self.mode == Mode::Start
             && match self.scope {
@@ -361,31 +370,37 @@ impl<'a> Request<'a> {
         }
         for (name, expected) in &mut self.services {
             let svc = &current[name];
-            let changed = match expected {
-                Service::WaitingToStart { generation, .. } => *generation != svc.generation,
-                Service::Starting {
-                    generation,
-                    container_id,
-                    issued_at,
-                    ..
-                } => {
-                    svc.generation != *generation
-                        && !confirms_start(svc, *generation, container_id, *issued_at)
-                }
-                Service::Running { run, generation } => {
-                    svc.state != ServiceState::Running
-                        || svc.generation != *generation
-                        || svc.run.as_ref() != Some(run)
-                }
-                _ => false,
-            };
-            if changed {
+            if expected.run_changed(svc) {
                 let reason = changed_run(name, svc);
                 *expected = Service::Unavailable(reason.clone());
                 return Err(reason);
             }
         }
         Ok(())
+    }
+}
+
+impl Service {
+    /// The service's observed run is no longer the one this stage expects.
+    fn run_changed(&self, svc: &ServiceRuntime) -> bool {
+        match self {
+            Service::WaitingToStart { generation, .. } => *generation != svc.generation,
+            Service::Starting {
+                generation,
+                container_id,
+                issued_at,
+                ..
+            } => {
+                svc.generation != *generation
+                    && !confirms_start(svc, *generation, container_id, *issued_at)
+            }
+            Service::Running { run, generation } => {
+                svc.state != ServiceState::Running
+                    || svc.generation != *generation
+                    || svc.run.as_ref() != Some(run)
+            }
+            _ => false,
+        }
     }
 }
 

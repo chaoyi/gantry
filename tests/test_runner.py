@@ -20,9 +20,9 @@ time.sleep(float(wait))
 '''
 
 
-def gantry_test(stack, target, *options, command):
+def gantry_test(stack, target, *options, command, timeout=90):
     return subprocess.run([sys.executable, str(SCRIPT), target, '--url', stack.base, *options, '--', *command],
-                          capture_output=True, text=True, timeout=90)
+                          capture_output=True, text=True, timeout=timeout)
 
 
 def container_id(stack, service):
@@ -30,9 +30,10 @@ def container_id(stack, service):
                                    text=True, timeout=30).strip()
 
 
-def test_quick_start(green):
-    """README Quick Start: after converging app, a Redis command runs under the app watch."""
-    result = gantry_test(green, 'app', command=green.compose_argv('exec', '-T', 'redis', 'redis-cli', 'ping'))
+def test_quick_start(demo):
+    """README Quick Start: one call converges app and runs a Redis command under its watch."""
+    result = gantry_test(demo, 'app', '--converge', '--timeout', '90', timeout=200,
+                         command=demo.compose_argv('exec', '-T', 'redis', 'redis-cli', 'ping'))
     assert result.returncode == 0, result
     assert json.loads(result.stdout) == {'target': 'app', 'event': 'finished', 'result': 'ok'}, result.stdout
     assert 'PONG' in result.stderr, result.stderr

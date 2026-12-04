@@ -24,7 +24,7 @@ use crate::{
     probe::{
         ProbeResult,
         log::{LogEvent, LogWatch, latest_log, scan_watch_log, watch_log},
-        run_single_attempt,
+        run_probe,
     },
 };
 
@@ -80,9 +80,7 @@ pub(super) async fn upgrade(
     if query.timeout == 0 {
         return Err(GantryError::Validation("timeout must be positive".into()));
     }
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(query.timeout))
-        .ok_or_else(|| GantryError::Validation("timeout is too large".into()))?;
+    let deadline = crate::ops::deadline_after(Duration::from_secs(query.timeout))?;
     let watch = Watch {
         state,
         target,
@@ -451,9 +449,16 @@ impl Watch {
                 }
             }
             ProbeConfig::Tcp { .. } => {
-                let check =
-                    run_single_attempt(docker, &probe.service, run, config, remaining, defaults)
-                        .await;
+                let check = run_probe(
+                    docker,
+                    &probe.service,
+                    run,
+                    config,
+                    remaining,
+                    defaults,
+                    false,
+                )
+                .await;
                 match check.result {
                     ProbeResult::Ok { .. } => Ok(()),
                     ProbeResult::Failed { error, .. } => {

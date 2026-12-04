@@ -54,11 +54,17 @@ pub fn validate(setup: &SetupJson, base_dir: &Path) -> Result<()> {
         }
 
         if let ImageDef::Build { build } = &svc.image {
-            let dockerfile = base_dir.join(&build.context).join(&build.dockerfile);
+            let context = base_dir.join(&build.context);
+            let dockerfile = context.join(&build.dockerfile);
             if !is_inner_path(&build.dockerfile) {
                 errors.push(format!(
                     "{owner}: dockerfile {:?} must be a relative path inside the build context",
                     build.dockerfile
+                ));
+            } else if !context.is_dir() {
+                errors.push(format!(
+                    "{owner}: build context not found: {}",
+                    context.display()
                 ));
             } else if !dockerfile.is_file() {
                 errors.push(format!(
@@ -75,7 +81,11 @@ pub fn validate(setup: &SetupJson, base_dir: &Path) -> Result<()> {
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(Error::Validation(errors.join("\n")))
+        Err(Error::Validation(format!(
+            "setup {:?} is invalid:\n  {}",
+            setup.name,
+            errors.join("\n  ")
+        )))
     }
 }
 
@@ -85,25 +95,31 @@ fn check_files(owner: &str, files: &[FileDef], base_dir: &Path, errors: &mut Vec
             errors.push(format!("{owner}: {e}"));
         }
         let src = base_dir.join(&file.src);
-        let problem = if file.template {
-            if src.is_dir() {
-                Some("template source is a directory, not a file")
-            } else {
-                (!src.is_file()).then_some("template file not found")
+        let path = src.display();
+        // A trailing / asks for a directory copy; a template is one file.
+        let problem = match (file.template, file.src.ends_with('/')) {
+            (true, _) if src.is_dir() => {
+                format!("template source is a directory, not a file: {path}")
             }
-        } else if file.src.ends_with('/') {
-            (!src.is_dir()).then_some("directory not found")
-        } else {
-            (!src.is_file()).then_some("file not found")
+            (true, _) if !src.is_file() => format!("template file not found: {path}"),
+            (false, true) if base_dir.join(file.src.trim_end_matches('/')).is_file() => {
+                format!("{path} is a file; drop the trailing / to copy it")
+            }
+            (false, true) if !src.is_dir() => format!("directory not found: {path}"),
+            (false, false) if src.is_dir() => {
+                format!("{path} is a directory; end src with / to copy it")
+            }
+            (false, false) if !src.is_file() => format!("file not found: {path}"),
+            _ => continue,
         };
-        if let Some(problem) = problem {
-            errors.push(format!("{owner}: {problem}: {}", src.display()));
-        }
+        errors.push(format!("{owner}: {problem}"));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::generator::fixture;
 
@@ -151,32 +167,55 @@ mod tests {
     }
 
     #[test]
-    fn template_directory_rejected_by_validation() {
+    fn a_source_ends_with_a_slash_exactly_when_it_is_a_directory() {
         let base = fixture::sources();
         fixture::write(base.path(), "conf/a.toml", "");
-        let mut input = fixture::json();
-        input["services"]["app"]["files"] =
-            serde_json::json!([{"src": "conf/", "dst": "c/", "template": true}]);
-        let error = check(input, base.path()).unwrap_err().to_string();
-        assert!(error.contains("template source is a directory"), "{error}");
+        for (file, problem) in [
+            (
+                serde_json::json!({"src": "conf/", "dst": "c/", "template": true}),
+                "template source is a directory",
+            ),
+            (
+                serde_json::json!({"src": "conf", "dst": "c"}),
+                "conf is a directory; end src with / to copy it",
+            ),
+            (
+                serde_json::json!({"src": "conf/a.toml/", "dst": "c/"}),
+                "conf/a.toml/ is a file; drop the trailing / to copy it",
+            ),
+        ] {
+            let mut input = fixture::json();
+            input["services"]["app"]["files"] = serde_json::json!([file]);
+            let error = check(input, base.path()).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]
     fn collects_every_missing_source() {
         let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("app")).unwrap();
         let mut input = fixture::json();
         input["services"]["app"]["files"] = serde_json::json!([
             {"src": "missing1.txt", "dst": "a.txt"},
             {"src": "missing/", "dst": "b/"}
         ]);
+        input["services"]["db"]["image"] = serde_json::json!({
+            "build": {"context": "db", "dockerfile": "Dockerfile"}
+        });
         let error = check(input, base.path()).unwrap_err().to_string();
-        assert!(error.contains("Dockerfile not found"), "{error}");
-        assert!(error.contains("file not found"), "{error}");
-        assert!(error.contains("directory not found"), "{error}");
-        assert!(
-            error.contains("shared files: template file not found"),
-            "{error}"
-        );
-        assert_eq!(error.lines().count(), 4, "{error}");
+        let problems = [
+            "setup \"demo\" is invalid:",
+            "  service \"app\": Dockerfile not found:",
+            "  service \"app\": file not found:",
+            "  service \"app\": directory not found:",
+            "  service \"db\": build context not found:",
+            "  shared files: template file not found:",
+        ];
+        let lines: Vec<_> = error.lines().collect();
+        assert_eq!(lines.len(), problems.len(), "{error}");
+        for (line, problem) in lines.iter().zip(problems) {
+            assert!(line.starts_with(problem), "{error}");
+        }
     }
 }

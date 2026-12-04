@@ -3,9 +3,9 @@ mod origin;
 pub mod routes;
 #[cfg(test)]
 mod tests;
-pub mod view;
+mod view;
 mod watch;
-pub mod ws;
+mod ws;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;

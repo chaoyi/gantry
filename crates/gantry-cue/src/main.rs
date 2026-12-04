@@ -7,16 +7,22 @@ use std::process;
 
 use clap::Parser;
 
-/// CUE-based configuration generator for Gantry.
+/// Generate a Gantry stack's docker-compose.yml and gantry.yaml from a CUE setup.
 ///
-/// Exports a CUE setup directory into docker-compose.yml + gantry.yaml,
-/// ready for `docker compose up`. Paths in the setup resolve from the CUE
-/// module root (the nearest directory containing cue.mod), and the output
-/// goes to <root>/output/<name>.
+/// Runs `cue export` in SETUP_DIR, whose package unifies with gantry.#Setup.
+/// Paths in the setup resolve from the CUE module root, the nearest directory
+/// at or above SETUP_DIR that contains cue.mod. The output goes to
+/// <root>/output/<name>: the two files, each service's build context and
+/// files under services/<service>/, and the shared files under shared/. It
+/// replaces the previous output only when generation succeeds.
+///
+/// Start the stack from the output directory:
+///   docker compose build
+///   docker compose up --no-start && docker compose start gantry
 #[derive(Parser)]
-#[command(name = "gantry-cue", version)]
+#[command(name = "gantry-cue", version, verbatim_doc_comment)]
 struct Cli {
-    /// Path to the setup directory (e.g. setups/demo)
+    /// Directory of the setup's CUE package, such as setups/demo
     setup_dir: PathBuf,
 }
 

@@ -8,7 +8,8 @@ Chromium and checks, without changing the stack:
 - every text element renders at 11px or larger;
 - target cards list configured probes plus dependency targets only;
 - fit-to-view, the zoom buttons and the `f` key change the view;
-- selecting a service, a probe and a target fills the inspector from the API;
+- selecting a service, a probe and a target fills the inspector from the API,
+  and clicking the selected tree row closes it;
 - the context menu is made of buttons and closes on Escape;
 - with a simulated WS snapshot (event history, a running operation), the event
   list replays the history, the header shows the operation and actions are
@@ -118,11 +119,14 @@ def static_checks(page, base, graph):
 
     print("Inspector")
     svc = graph["services"][0]
-    page.click(f'.tree-node[data-svc="{svc["name"]}"]')
+    row = f'.tree-node[data-key="svc:{svc["name"]}"]'
+    page.click(row)
     inspector_ready(page, "service", svc["name"])
     check("service inspector shows runtime", "Runtime" in page.inner_text("#insp-body"))
     check("service inspector actions are buttons",
           page.locator("#insp-body .insp-actions button").count() == 4)
+    page.click(row)
+    check("clicking the selected tree row closes it", page.get_attribute(row, "aria-expanded") == "false")
     probe = next((p for s in graph["services"] for p in s["probes"] if p["name"] != "ready"), None)
     if probe:
         owner = next(s for s in graph["services"] if probe in s["probes"])
@@ -131,7 +135,7 @@ def static_checks(page, base, graph):
         inspector_ready(page, "probe", ref)
         check("probe inspector shows its type", "Type" in page.inner_text("#insp-body"))
     tgt = graph["targets"][0]
-    page.click(f'.tree-node[data-target="{tgt["name"]}"] >> nth=0')
+    page.click(f'.tree-node[data-key="tgt:{tgt["name"]}"]')
     inspector_ready(page, "target", tgt["name"])
     check("target inspector lists services", "Services" in page.inner_text("#insp-body"))
     page.keyboard.press("Escape")
@@ -181,7 +185,7 @@ def simulated_contract(browser, base, local_ui, graph, errors, foreign):
     op_class = page.get_attribute("#op-status", "class")
     check("header shows the running operation",
           op_class == "running" and f"converge {tgt}" in page.inner_text("#op-status"), op_class)
-    page.click(f'.tree-node[data-svc="{svc}"]')
+    page.click(f'.tree-node[data-key="svc:{svc}"]')
     inspector_ready(page, "service", svc)
     disabled = page.evaluate("() => [...document.querySelectorAll('#insp-body [data-action]')].every(b => b.disabled)")
     check("actions are disabled while busy", disabled)

@@ -13,21 +13,20 @@ use crate::model::{
 };
 use crate::probe::{ProbeOutcome, ProbeResult};
 
-/// Mark all probes in a service as red with the given reason, collecting state changes.
-/// Used by stop (Stopped) and watcher handle_die (ContainerDied).
+/// Mark every probe of a stopped or crashed service red for `reason`,
+/// collecting the state changes.
 pub fn mark_all_probes_red(
-    svc_name: &str,
     svc: &mut ServiceRuntime,
-    red_reason_fn: impl Fn() -> RedReason,
+    reason: RedReason,
 ) -> Vec<(ProbeRef, ProbeState, ProbeState)> {
-    let mut changes = Vec::new();
-    for (probe_name, probe) in svc.probes.iter_mut() {
-        let prev = probe.state.clone();
-        let new_state = ProbeState::Red(red_reason_fn());
-        probe.state = new_state.clone();
-        changes.push((ProbeRef::new(svc_name, probe_name), new_state, prev));
-    }
-    changes
+    svc.probes
+        .values_mut()
+        .map(|probe| {
+            let red = ProbeState::Red(reason.clone());
+            let prev = std::mem::replace(&mut probe.state, red.clone());
+            (probe.probe_ref.clone(), red, prev)
+        })
+        .collect()
 }
 
 /// Activate a target and all its transitive dependency targets.
@@ -53,10 +52,14 @@ pub fn propagate_all_pending(
     svc_name: &str,
     services: &mut IndexMap<String, ServiceRuntime>,
 ) -> Vec<(ProbeRef, ProbeState, ProbeState)> {
-    let probe_names: Vec<String> = services[svc_name].probes.keys().cloned().collect();
+    let probes: Vec<ProbeRef> = services[svc_name]
+        .probes
+        .values()
+        .map(|probe| probe.probe_ref.clone())
+        .collect();
     let mut changes = Vec::new();
-    for probe_name in &probe_names {
-        graph.propagate_pending(&format!("{svc_name}.{probe_name}"), services, &mut changes);
+    for probe in &probes {
+        graph.propagate_pending(probe, services, &mut changes);
     }
     changes
 }
@@ -116,53 +119,29 @@ fn resolve_ok_state(
     }
 }
 
-/// Publish one observation while its service still has the dispatched generation.
+/// Publish one observation while its service still has the `generation`
+/// the check was dispatched for; a result from an earlier run is dropped.
 pub(super) async fn apply_probe_result(
     state: &AppState,
     probe_ref: &ProbeRef,
+    generation: u64,
     outcome: &ProbeOutcome,
     probe_statuses: &mut IndexMap<String, ProbeStatus>,
 ) -> bool {
     let mut runtime = state.runtime.write().await;
     let services = &mut runtime.services;
     let svc = &services[&probe_ref.service];
-    if svc.state != ServiceState::Running || svc.generation != outcome.generation {
+    if svc.state != ServiceState::Running || svc.generation != generation {
         return false;
     }
 
     // Publish attempts only after confirming the result belongs to this run.
-    let last_idx = outcome.attempts.len().saturating_sub(1);
-    for (i, att) in outcome.attempts.iter().enumerate() {
-        let mut event = if i == last_idx && !outcome.matched_lines.is_empty() {
-            let last_line = outcome.matched_lines.last().cloned().into_iter().collect();
-            Event::probe_result_with_lines(
-                probe_ref,
-                att.ok,
-                Some(att.elapsed_ms),
-                att.attempt,
-                att.error.clone(),
-                last_line,
-                att.ts,
-            )
-        } else {
-            Event::probe_result(
-                probe_ref,
-                att.ok,
-                Some(att.elapsed_ms),
-                att.attempt,
-                att.error.clone(),
-                att.ts,
-            )
-        };
-        // Set probe type detail (e.g. "tcp :8080", "log \"ready\"")
-        if let Event::ProbeResult {
-            ref mut probe_detail,
-            ..
-        } = event
-        {
-            *probe_detail = Some(att.detail.clone());
-        }
-        state.events.emit(event);
+    let last = outcome.attempts.len().saturating_sub(1);
+    for (i, attempt) in outcome.attempts.iter().enumerate() {
+        let line = outcome.matched_line.clone().filter(|_| i == last);
+        state
+            .events
+            .emit(Event::probe_attempt(probe_ref, attempt, line));
     }
 
     let (new_state, duration_ms, error) = match &outcome.result {
@@ -185,7 +164,7 @@ pub(super) async fn apply_probe_result(
     probe.state = new_state.clone();
     probe.last_probe_ms = elapsed;
     probe.last_error = error.clone();
-    probe.last_log_match = outcome.matched_lines.last().cloned();
+    probe.last_log_match = outcome.matched_line.clone();
     state.events.emit(Event::probe_state_change(
         probe_ref,
         new_state.clone(),
@@ -208,11 +187,11 @@ pub(super) async fn apply_probe_result(
     if new_state.is_green() && !prev.is_green() {
         state
             .graph
-            .propagate_recovery(&probe_ref.to_string(), services, &mut changes);
+            .propagate_recovery(probe_ref, services, &mut changes);
     } else if new_state.is_red() {
         state
             .graph
-            .propagate_pending(&probe_ref.to_string(), services, &mut changes);
+            .propagate_pending(probe_ref, services, &mut changes);
     }
     emit_propagated_changes(state, services, &changes, probe_statuses);
     new_state.is_green()

@@ -733,26 +733,18 @@ mod tests {
     // ── SvcDisplayState tests ──
 
     fn make_svc(state: ServiceState, probe_states: &[ProbeState]) -> ServiceRuntime {
-        let mut probes = IndexMap::new();
-        for (i, ps) in probe_states.iter().enumerate() {
-            probes.insert(
-                format!("probe{i}"),
-                ProbeRuntime {
-                    probe_ref: ProbeRef::new("test", &format!("probe{i}")),
-                    state: ps.clone(),
-                    probe_config: crate::config::ProbeConfig::Meta,
-                    readiness: true,
-                    depends_on: vec![],
-                    last_probe_ms: None,
-                    last_error: None,
-                    last_log_match: None,
-                },
-            );
-        }
+        let probes = probe_states.iter().enumerate().map(|(i, ps)| {
+            let name = format!("probe{i}");
+            let probe = ProbeRuntime {
+                probe_ref: ProbeRef::new("test", &name),
+                ..make_probe(ps.clone())
+            };
+            (name, probe)
+        });
         ServiceRuntime {
             container: "test-1".into(),
             state,
-            probes,
+            probes: probes.collect(),
             start_after: vec![],
             generation: 0,
             run: None,

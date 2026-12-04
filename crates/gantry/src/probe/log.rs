@@ -238,7 +238,7 @@ pub async fn probe_log(
     failure: Option<&str>,
     timeout: Duration,
     follow: bool,
-) -> (ProbeResult, Vec<String>) {
+) -> (ProbeResult, Option<String>) {
     let start = Instant::now();
     let observed = match Patterns::new(success, failure) {
         Ok(patterns) => {
@@ -253,21 +253,28 @@ pub async fn probe_log(
     match observed {
         Ok(LogEvent::Success { line, .. }) => (
             ProbeResult::Ok { duration_ms },
-            vec![line.trim().to_owned()],
+            Some(line.trim().to_owned()),
         ),
         Ok(LogEvent::Failure { line, .. }) => (
             ProbeResult::Failed {
                 error: "failure pattern matched".into(),
                 duration_ms,
             },
-            vec![line.trim().to_owned()],
+            Some(line.trim().to_owned()),
         ),
-        Err(error) => (ProbeResult::Failed { error, duration_ms }, Vec::new()),
+        Err(error) => (ProbeResult::Failed { error, duration_ms }, None),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::{OriginalUri, Query};
+    use axum::routing::get;
+
     use super::*;
 
     #[test]
@@ -366,12 +373,6 @@ mod tests {
 
     #[tokio::test]
     async fn follows_and_scans_the_pinned_epoch_and_reports_a_live_eof() {
-        use axum::Router;
-        use axum::extract::{OriginalUri, Query};
-        use axum::routing::get;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
         let run = ContainerRun {
             id: "pinned-id".into(),
             started_at: "2026-12-02T12:34:56.200000001Z".parse().unwrap(),
@@ -444,12 +445,6 @@ mod tests {
     }
 
     async fn check_handoff(first: &'static str, last: &'static str) {
-        use axum::Router;
-        use axum::extract::{OriginalUri, Query};
-        use axum::routing::get;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let app = Router::new().fallback(get(
@@ -483,12 +478,12 @@ mod tests {
             id: "current-id".into(),
             started_at: "2026-12-02T12:34:55.200Z".parse().unwrap(),
         };
-        let (result, lines) = tokio::select! {
+        let (result, line) = tokio::select! {
             result = probe_log(&docker, &run, "^READY$", Some("^FAILED$"), Duration::from_secs(2), true) => result,
             _ = async { axum::serve(listener, app).await } => panic!("log server closed early"),
         };
         assert_eq!(matches!(result, ProbeResult::Ok { .. }), last == "READY");
-        assert_eq!(lines, [last]);
+        assert_eq!(line.as_deref(), Some(last));
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         for (path, query) in requests.iter() {

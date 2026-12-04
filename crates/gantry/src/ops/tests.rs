@@ -20,17 +20,12 @@ async fn green() -> Arc<AppState> {
     state
 }
 
-/// A result of the services' first observed runs.
-fn outcome(result: ProbeResult) -> ProbeOutcome {
-    let mut outcome = ProbeOutcome::immediate(result);
-    outcome.generation = 0;
-    outcome
-}
-
-/// Apply a check of `key` and report whether it was accepted.
-async fn apply(state: &AppState, key: &str, outcome: &ProbeOutcome) -> bool {
+/// Apply a check of `key` on its service's first observed run and report
+/// whether it was accepted.
+async fn apply(state: &AppState, key: &str, result: ProbeResult) -> bool {
     let pr = ProbeRef::parse(key).unwrap();
-    apply_probe_result(state, &pr, outcome, &mut indexmap::IndexMap::new()).await
+    let outcome = ProbeOutcome::immediate(result);
+    apply_probe_result(state, &pr, 0, &outcome, &mut indexmap::IndexMap::new()).await
 }
 
 // ── apply_probe_result tests ──
@@ -43,12 +38,7 @@ async fn apply_probe_ok_all_deps_green() {
     let reprobing = ProbeState::Pending(PendingReason::Reprobing);
     state.runtime.write().await.set("app.http", reprobing);
 
-    apply(
-        &state,
-        "app.http",
-        &outcome(ProbeResult::Ok { duration_ms: 5 }),
-    )
-    .await;
+    apply(&state, "app.http", ProbeResult::Ok { duration_ms: 5 }).await;
 
     assert!(state.runtime.read().await.probe("app.http").is_green());
 }
@@ -64,12 +54,7 @@ async fn apply_probe_ok_dep_red() {
         runtime.set("app.http", ProbeState::Pending(PendingReason::Reprobing));
     }
 
-    apply(
-        &state,
-        "app.http",
-        &outcome(ProbeResult::Ok { duration_ms: 5 }),
-    )
-    .await;
+    apply(&state, "app.http", ProbeResult::Ok { duration_ms: 5 }).await;
 
     // Probe passed but dep is red → stays Red(DepRed)
     let runtime = state.runtime.read().await;
@@ -91,12 +76,7 @@ async fn apply_probe_ok_dep_pending() {
         runtime.set("app.http", ProbeState::Pending(PendingReason::Reprobing));
     }
 
-    apply(
-        &state,
-        "app.http",
-        &outcome(ProbeResult::Ok { duration_ms: 5 }),
-    )
-    .await;
+    apply(&state, "app.http", ProbeResult::Ok { duration_ms: 5 }).await;
 
     // Probe passed but dep is pending → stays Pending(DepNotReady)
     let runtime = state.runtime.read().await;
@@ -111,11 +91,11 @@ async fn apply_probe_ok_dep_pending() {
 async fn apply_probe_failed() {
     let state = green().await;
 
-    let failure = outcome(ProbeResult::Failed {
+    let failure = ProbeResult::Failed {
         error: "connection refused".into(),
         duration_ms: 100,
-    });
-    apply(&state, "app.http", &failure).await;
+    };
+    apply(&state, "app.http", failure).await;
 
     assert!(state.runtime.read().await.probe("app.http").is_red());
 }
@@ -125,17 +105,15 @@ async fn reject_previous_generation_and_stopped_results() {
     let state = green().await;
     let pr = ProbeRef::new("app", "http");
     let mut statuses = indexmap::IndexMap::new();
-    let mut outcome = ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 1 });
-    outcome.generation = 3;
+    let outcome = ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 1 });
     {
         let mut runtime = state.runtime.write().await;
         runtime.services["app"].generation = 4;
         runtime.set("app.http", ProbeState::Red(RedReason::ContainerDied));
     }
-    assert!(!apply_probe_result(&state, &pr, &outcome, &mut statuses).await);
+    assert!(!apply_probe_result(&state, &pr, 3, &outcome, &mut statuses).await);
     state.runtime.write().await.services["app"].state = ServiceState::Stopped;
-    outcome.generation = 4;
-    assert!(!apply_probe_result(&state, &pr, &outcome, &mut statuses).await);
+    assert!(!apply_probe_result(&state, &pr, 4, &outcome, &mut statuses).await);
     assert!(statuses.is_empty());
     assert!(state.runtime.read().await.probe("app.http").is_red());
 }
@@ -152,9 +130,14 @@ async fn passing_checks_in_dependency_order_turn_every_probe_green() {
             }
         }
     }
-    for key in state.graph.probe_topo_order().to_vec() {
+    for key in state
+        .graph
+        .probe_topo_order()
+        .iter()
+        .map(ToString::to_string)
+    {
         assert!(
-            apply(&state, &key, &outcome(ProbeResult::Ok { duration_ms: 1 })).await,
+            apply(&state, &key, ProbeResult::Ok { duration_ms: 1 }).await,
             "{key} should pass once its dependencies have"
         );
     }
@@ -172,7 +155,7 @@ async fn stopping_a_service_publishes_its_stopped_probes() {
         let mut runtime = state.runtime.write().await;
         let db = &mut runtime.services["db"];
         db.state = ServiceState::Stopped;
-        let changes = mark_all_probes_red("db", db, || RedReason::Stopped);
+        let changes = mark_all_probes_red(db, RedReason::Stopped);
         emit_propagated_changes(&state, &runtime.services, &changes, &mut Default::default());
     }
     let mut stopped = Vec::new();
@@ -218,9 +201,11 @@ async fn mark_pending_propagates_downstream() {
         let pending = ProbeState::Pending(PendingReason::Reprobing);
         runtime.set("db.ready", pending.clone());
         let mut changes = vec![(ProbeRef::new("db", "ready"), pending, ProbeState::Green)];
-        state
-            .graph
-            .propagate_pending("db.ready", &mut runtime.services, &mut changes);
+        state.graph.propagate_pending(
+            &ProbeRef::new("db", "ready"),
+            &mut runtime.services,
+            &mut changes,
+        );
         emit_propagated_changes(&state, &runtime.services, &changes, &mut statuses);
     }
 

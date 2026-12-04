@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::error::{Error, IoContext, Result};
 
-use super::schema::{BuildDef, FileDef};
+use super::schema::FileDef;
 use super::validate::is_inner_path;
 
 /// Directory names never copied. A build output directory such as `target/`
@@ -19,7 +19,7 @@ pub struct Exclude {
     /// not copy the output into itself.
     output_root: PathBuf,
     /// Template sources of every service and shared file: rendered by
-    /// `process_files`, never copied raw.
+    /// `write_files`, never copied raw.
     templates: Vec<PathBuf>,
 }
 
@@ -39,25 +39,11 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     path.canonicalize().at(path)
 }
 
-/// Copy a service's build context into its output directory.
-pub fn copy_build_context(
-    build: &BuildDef,
-    base_dir: &Path,
-    output_svc_dir: &Path,
-    exclude: &Exclude,
-) -> Result<()> {
-    copy_tree(
-        &canonical(&base_dir.join(&build.context))?,
-        output_svc_dir,
-        exclude,
-    )
-}
-
 /// Copy a directory tree, following symlinks: a linked file is copied as
 /// its target and a linked directory as its contents. A link to a directory
 /// that is already being copied is reported and skipped, so a link cycle
 /// cannot recurse.
-fn copy_tree(src_dir: &Path, dst_dir: &Path, exclude: &Exclude) -> Result<()> {
+pub fn copy_tree(src_dir: &Path, dst_dir: &Path, exclude: &Exclude) -> Result<()> {
     copy_dir(&canonical(src_dir)?, dst_dir, exclude, &mut Vec::new())
 }
 
@@ -77,6 +63,14 @@ fn copy_dir(
         let name = entry.file_name();
         let src = entry.path();
         let dst = dst_dir.join(&name);
+        if src.is_symlink() && !src.exists() {
+            let target = fs::read_link(&src).at(&src)?;
+            return Err(Error::Failed(format!(
+                "{} is a broken symlink to {}; remove it or restore its target",
+                src.display(),
+                target.display()
+            )));
+        }
         let real = canonical(&src)?;
         if real.is_dir() {
             if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) || real == exclude.output_root {
@@ -102,24 +96,25 @@ fn copy_dir(
 }
 
 fn copy_file(src: &Path, dst: &Path) -> Result<()> {
-    fs::copy(src, dst).map_err(|e| {
-        Error::Operation(format!("copy {} to {}: {e}", src.display(), dst.display()))
-    })?;
+    fs::copy(src, dst)
+        .map_err(|e| Error::Failed(format!("copy {} to {}: {e}", src.display(), dst.display())))?;
     Ok(())
 }
 
-/// Process file entries for a service: copy static files and directories,
-/// render templates.
-pub fn process_files(
+/// Write file entries into `out_dir`, a service's directory or `shared/`:
+/// copy files and directories, render templates. `owner` names the
+/// service or the shared files in errors.
+pub fn write_files(
+    owner: &str,
     files: &[FileDef],
     base_dir: &Path,
-    output_svc_dir: &Path,
+    out_dir: &Path,
     exclude: &Exclude,
 ) -> Result<()> {
     for file in files {
         crate::interrupt::check()?;
         let src_path = base_dir.join(&file.src);
-        let dst_path = output_svc_dir.join(dst_path(file).map_err(Error::Validation)?);
+        let dst_path = out_dir.join(dst_path(file).map_err(Error::Validation)?);
 
         if let Some(parent) = dst_path.parent() {
             fs::create_dir_all(parent).at(parent)?;
@@ -127,11 +122,11 @@ pub fn process_files(
 
         if file.template {
             let template = fs::read_to_string(&src_path).at(&src_path)?;
-            let rendered = render(&template, file.context.as_ref())
-                .map_err(|e| Error::Config(format!("{}: {e}", src_path.display())))?;
+            let rendered = render(&file.src, &template, file.context.as_ref())
+                .map_err(|e| Error::Failed(format!("{owner}: {e}")))?;
             fs::write(&dst_path, rendered).at(&dst_path)?;
         } else if file.src.ends_with('/') {
-            copy_tree(&canonical(&src_path)?, &dst_path, exclude)?;
+            copy_tree(&src_path, &dst_path, exclude)?;
         } else {
             copy_file(&src_path, &dst_path)?;
         }
@@ -144,7 +139,8 @@ pub fn process_files(
 /// stay inside the output directory.
 pub fn dst_path(file: &FileDef) -> std::result::Result<PathBuf, String> {
     let dst = if file.dst.contains("{{") {
-        render(&file.dst, file.context.as_ref()).map_err(|e| format!("dst {:?}: {e}", file.dst))?
+        render("dst", &file.dst, file.context.as_ref())
+            .map_err(|e| format!("dst {:?}: {e}", file.dst))?
     } else {
         file.dst.clone()
     };
@@ -154,14 +150,23 @@ pub fn dst_path(file: &FileDef) -> std::result::Result<PathBuf, String> {
     Ok(PathBuf::from(dst))
 }
 
-/// Render a Tera template. The message carries Tera's whole cause chain,
-/// which holds the line and the missing variable.
-fn render(template: &str, context: Option<&Value>) -> std::result::Result<String, String> {
+/// Render a Tera template without escaping. Errors call the template
+/// `name` and carry Tera's whole cause chain, which holds the line and the
+/// missing variable.
+fn render(
+    name: &str,
+    template: &str,
+    context: Option<&Value>,
+) -> std::result::Result<String, String> {
     let context = match context {
         Some(value) => tera::Context::from_value(value.clone()).map_err(|e| chain(&e))?,
         None => tera::Context::new(),
     };
-    tera::Tera::one_off(template, &context, false).map_err(|e| chain(&e))
+    let mut tera = tera::Tera::default();
+    tera.autoescape_on(Vec::new());
+    tera.add_raw_template(name, template)
+        .map_err(|e| chain(&e))?;
+    tera.render(name, &context).map_err(|e| chain(&e))
 }
 
 fn chain(error: &dyn std::error::Error) -> String {
@@ -180,8 +185,9 @@ mod tests {
     use crate::generator::fixture::write;
     use serde_json::json;
 
-    fn no_exclusions(out: &Path) -> Exclude {
-        Exclude::new(out, []).unwrap()
+    /// `write_files` with nothing excluded.
+    fn write_all(files: &[FileDef], src: &Path, out: &Path) -> Result<()> {
+        write_files("test", files, src, out, &Exclude::new(out, [])?)
     }
 
     fn file(src: &str, dst: &str, template: bool, context: Option<Value>) -> FileDef {
@@ -191,6 +197,28 @@ mod tests {
             template,
             context,
         }
+    }
+
+    #[test]
+    fn a_broken_symlink_in_a_copied_directory_is_named() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        write(src.path(), "conf/app.toml", "");
+        std::os::unix::fs::symlink("gone.toml", src.path().join("conf/old.toml")).unwrap();
+
+        let error = write_all(
+            &[file("conf/", "conf/", false, None)],
+            src.path(),
+            out.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.ends_with(
+                "conf/old.toml is a broken symlink to gone.toml; remove it or restore its target"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -210,7 +238,7 @@ mod tests {
             Some(context),
         )];
 
-        process_files(&files, src.path(), out.path(), &no_exclusions(out.path())).unwrap();
+        write_all(&files, src.path(), out.path()).unwrap();
 
         let content = fs::read_to_string(out.path().join("config-dev.toml")).unwrap();
         assert_eq!(content, "port = 8080\nlog_level = \"info\"\n");
@@ -228,7 +256,7 @@ mod tests {
             file("migrations/", "migrations/", false, None),
         ];
 
-        process_files(&files, src.path(), out.path(), &no_exclusions(out.path())).unwrap();
+        write_all(&files, src.path(), out.path()).unwrap();
 
         let out = out.path();
         assert_eq!(
@@ -243,16 +271,17 @@ mod tests {
     }
 
     #[test]
-    fn template_errors_name_the_source_and_cause() {
+    fn template_errors_name_the_owner_source_and_cause() {
         let src = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
         write(src.path(), "bad.tmpl", "{{ missing }}");
         let files = [file("bad.tmpl", "out.txt", true, None)];
 
-        let error = process_files(&files, src.path(), out.path(), &no_exclusions(out.path()))
+        let error = write_all(&files, src.path(), out.path())
             .unwrap_err()
             .to_string();
-        assert!(error.contains("bad.tmpl"), "{error}");
+        assert!(error.starts_with("test: "), "{error}");
+        assert!(error.contains("'bad.tmpl'"), "{error}");
         assert!(error.contains("missing"), "{error}");
     }
 
@@ -261,25 +290,9 @@ mod tests {
         let src = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
         let files = [file("absent.txt", "absent.txt", false, None)];
-        let error = process_files(&files, src.path(), out.path(), &no_exclusions(out.path()))
+        let error = write_all(&files, src.path(), out.path())
             .unwrap_err()
             .to_string();
         assert!(error.contains("absent.txt"), "{error}");
-    }
-
-    #[test]
-    fn build_context_copy() {
-        let base = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
-        write(base.path(), "Dockerfile", "FROM alpine");
-        let build = BuildDef {
-            context: ".".into(),
-            dockerfile: "Dockerfile".into(),
-        };
-        copy_build_context(&build, base.path(), out.path(), &no_exclusions(out.path())).unwrap();
-        assert_eq!(
-            fs::read_to_string(out.path().join("Dockerfile")).unwrap(),
-            "FROM alpine"
-        );
     }
 }

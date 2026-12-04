@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
+use petgraph::Direction::{Incoming, Outgoing};
 use petgraph::algo::toposort;
 use petgraph::graph::{DiGraph, NodeIndex};
 
 use crate::config::GantryConfig;
 use crate::error::{GantryError, Result};
-use crate::model::{ProbeRef, ProbeState, ServiceRuntime, ServiceState};
+use crate::model::{PendingReason, ProbeRef, ProbeState, RedReason, ServiceRuntime, ServiceState};
 
 pub struct DependencyGraph {
-    depends_on_graph: DiGraph<String, ()>,
-    probe_to_node: HashMap<String, NodeIndex>,
-    probe_topo_order: Vec<String>,
+    /// Health edges, from each `depends_on` probe to its dependent.
+    depends_on_graph: DiGraph<ProbeRef, ()>,
+    probe_to_node: HashMap<ProbeRef, NodeIndex>,
+    probe_topo_order: Vec<ProbeRef>,
     target_graph: DiGraph<String, ()>,
     tgt_to_node: HashMap<String, NodeIndex>,
 }
@@ -61,30 +63,31 @@ impl DependencyGraph {
 
         for (svc_name, svc_config) in &config.services {
             for probe_name in svc_config.probes.keys() {
-                let key = format!("{svc_name}.{probe_name}");
-                let idx = depends_on_graph.add_node(key.clone());
-                probe_to_node.insert(key, idx);
+                let probe = ProbeRef::new(svc_name, probe_name);
+                let idx = depends_on_graph.add_node(probe.clone());
+                probe_to_node.insert(probe, idx);
             }
         }
+        let node_of =
+            |key: &str| ProbeRef::parse(key).and_then(|probe| probe_to_node.get(&probe).copied());
 
         for (svc_name, svc_config) in &config.services {
             for (probe_name, probe_entry) in &svc_config.probes {
-                let to_key = format!("{svc_name}.{probe_name}");
-                let to_idx = probe_to_node[&to_key];
+                let to_idx = probe_to_node[&ProbeRef::new(svc_name, probe_name)];
                 for dep_str in &probe_entry.depends_on {
-                    let from_idx = probe_to_node.get(dep_str).ok_or_else(|| {
+                    let from_idx = node_of(dep_str).ok_or_else(|| {
                         GantryError::Validation(format!(
-                            "probe '{dep_str}' in depends_on of '{to_key}' does not exist"
+                            "probe '{dep_str}' in depends_on of '{svc_name}.{probe_name}' does not exist"
                         ))
                     })?;
-                    depends_on_graph.add_edge(*from_idx, to_idx, ());
+                    depends_on_graph.add_edge(from_idx, to_idx, ());
                 }
             }
         }
 
         for (name, service) in &config.services {
             for gate in &service.start_after {
-                if !probe_to_node.contains_key(gate) {
+                if node_of(gate).is_none() {
                     return Err(GantryError::Validation(format!(
                         "service '{name}' references unknown start_after probe '{gate}'"
                     )));
@@ -131,7 +134,7 @@ impl DependencyGraph {
         // Validate all target probe references
         for (tgt_name, tgt_config) in &config.targets {
             for probe_str in &tgt_config.probes {
-                if !probe_to_node.contains_key(probe_str) {
+                if node_of(probe_str).is_none() {
                     return Err(GantryError::Validation(format!(
                         "target '{tgt_name}' references unknown probe '{probe_str}'"
                     )));
@@ -155,22 +158,22 @@ impl DependencyGraph {
         })
     }
 
-    /// Topological order of probes via depends_on graph.
-    /// Returns probe keys (e.g., "db.port", "db.ready", "app.http") in dependency order:
-    /// a probe's deps always come before the probe itself.
-    pub fn probe_topo_order(&self) -> &[String] {
+    /// Every probe in dependency order: a probe's dependencies come before it.
+    pub fn probe_topo_order(&self) -> &[ProbeRef] {
         &self.probe_topo_order
     }
 
-    /// Get all probes that depend on the given probe (reverse depends_on).
-    pub fn reverse_depends_on(&self, probe_key: &str) -> Vec<String> {
-        let Some(&node_idx) = self.probe_to_node.get(probe_key) else {
-            return Vec::new();
-        };
-        self.depends_on_graph
-            .neighbors_directed(node_idx, petgraph::Direction::Outgoing)
-            .map(|idx| self.depends_on_graph[idx].clone())
-            .collect()
+    /// The probes whose health depends directly on `probe`.
+    pub fn dependents<'a>(
+        &'a self,
+        probe: &ProbeRef,
+    ) -> impl Iterator<Item = &'a ProbeRef> + use<'a> {
+        let graph = &self.depends_on_graph;
+        self.probe_to_node
+            .get(probe)
+            .into_iter()
+            .flat_map(move |&node| graph.neighbors_directed(node, Outgoing))
+            .map(move |idx| &graph[idx])
     }
 
     /// Propagate state change downstream through depends_on edges (BFS).
@@ -178,81 +181,60 @@ impl DependencyGraph {
     /// Only affects Green dependents (and Pending dependents when propagating Red).
     pub fn propagate_pending(
         &self,
-        probe_key: &str,
+        source: &ProbeRef,
         services: &mut IndexMap<String, ServiceRuntime>,
         changes: &mut Vec<(ProbeRef, ProbeState, ProbeState)>,
     ) {
-        let mut queue = VecDeque::new();
-        let mut visited = HashSet::new();
-        queue.push_back(probe_key.to_string());
-        visited.insert(probe_key.to_string());
+        let mut queue = VecDeque::from([source.clone()]);
+        let mut visited = HashSet::from([source.clone()]);
         // Track probes that are "effectively red" for propagation purposes,
         // including stopped service probes whose state wasn't changed.
         let mut effectively_red = HashSet::new();
-        if ProbeRef::parse(probe_key)
-            .and_then(|pr| {
-                services
-                    .get(&pr.service)?
-                    .probes
-                    .get(&pr.probe)
-                    .map(|p| p.state.is_red())
-            })
-            .unwrap_or(false)
+        if services
+            .get(&source.service)
+            .and_then(|svc| svc.probes.get(&source.probe))
+            .is_some_and(|probe| probe.state.is_red())
         {
-            effectively_red.insert(probe_key.to_string());
+            effectively_red.insert(source.clone());
         }
 
         while let Some(current) = queue.pop_front() {
             let source_is_red = effectively_red.contains(&current);
-            let current_ref = ProbeRef::parse(&current).unwrap();
-
-            let Some(&node_idx) = self.probe_to_node.get(&current) else {
-                continue;
-            };
-            for neighbor_idx in self
-                .depends_on_graph
-                .neighbors_directed(node_idx, petgraph::Direction::Outgoing)
-            {
-                let dep_key = &self.depends_on_graph[neighbor_idx];
-                if !visited.insert(dep_key.clone()) {
+            for dependent in self.dependents(&current) {
+                if !visited.insert(dependent.clone()) {
                     continue;
                 }
-                let Some(probe_ref) = ProbeRef::parse(dep_key) else {
-                    continue;
-                };
-                let Some(svc) = services.get_mut(&probe_ref.service) else {
+                let Some(svc) = services.get_mut(&dependent.service) else {
                     continue;
                 };
                 let svc_running = matches!(svc.state, ServiceState::Running);
-                if let Some(probe) = svc.probes.get_mut(&probe_ref.probe)
+                if let Some(probe) = svc.probes.get_mut(&dependent.probe)
                     && (probe.state.is_green() || (source_is_red && probe.state.is_pending()))
                 {
+                    // A stopped service's probe keeps its state but carries
+                    // red-ness forward.
+                    if source_is_red {
+                        effectively_red.insert(dependent.clone());
+                    }
                     if svc_running {
-                        let prev = probe.state.clone();
                         let propagate_as = if source_is_red {
-                            ProbeState::Red(crate::model::RedReason::DepRed {
-                                dep: current_ref.clone(),
+                            ProbeState::Red(RedReason::DepRed {
+                                dep: current.clone(),
                             })
                         } else {
-                            ProbeState::Pending(crate::model::PendingReason::DepNotReady {
-                                dep: current_ref.clone(),
+                            ProbeState::Pending(PendingReason::DepNotReady {
+                                dep: current.clone(),
                             })
                         };
-                        probe.state = propagate_as.clone();
+                        let prev = std::mem::replace(&mut probe.state, propagate_as.clone());
                         tracing::debug!(
-                            "prb [{dep_key}] → {} (dep {current})",
+                            "prb [{dependent}] → {} (dep {current})",
                             propagate_as.as_str()
                         );
-                        if propagate_as.is_red() {
-                            effectively_red.insert(dep_key.clone());
-                        }
-                        changes.push((probe_ref, propagate_as, prev));
-                    } else if source_is_red {
-                        // Stopped service: don't change state but carry red-ness forward
-                        effectively_red.insert(dep_key.clone());
+                        changes.push((dependent.clone(), propagate_as, prev));
                     }
                     // Always continue walking through stopped services
-                    queue.push_back(dep_key.clone());
+                    queue.push_back(dependent.clone());
                 }
             }
         }
@@ -263,84 +245,53 @@ impl DependencyGraph {
     ///
     /// Green is transitive — if a dep fluctuated, all downstream must re-verify.
     /// Skip: Pending (already queued), ProbeFailed (own failure), stopped services.
-    /// Recover: Green, Red(DepRed), Red(Stopped), Red(ContainerDied) on running services.
-    /// has_other_red guard prevents recovery when other deps are still blocking.
+    /// Recover: Green, Red(DepRed), Red(Stopped), Red(ContainerDied) on running services,
+    /// unless another dependency is still red.
     pub fn propagate_recovery(
         &self,
-        probe_key: &str,
+        source: &ProbeRef,
         services: &mut IndexMap<String, ServiceRuntime>,
         changes: &mut Vec<(ProbeRef, ProbeState, ProbeState)>,
     ) {
-        let mut queue = VecDeque::new();
-        let mut visited = HashSet::new();
-        queue.push_back(probe_key.to_string());
-        visited.insert(probe_key.to_string());
+        let mut queue = VecDeque::from([source.clone()]);
+        let mut visited = HashSet::from([source.clone()]);
 
         while let Some(current) = queue.pop_front() {
-            let current_ref = ProbeRef::parse(&current).unwrap();
-
-            let Some(&node_idx) = self.probe_to_node.get(&current) else {
-                continue;
-            };
-            for neighbor_idx in self
-                .depends_on_graph
-                .neighbors_directed(node_idx, petgraph::Direction::Outgoing)
-            {
-                let dep_key = &self.depends_on_graph[neighbor_idx];
-                if !visited.insert(dep_key.clone()) {
+            for dependent in self.dependents(&current) {
+                if !visited.insert(dependent.clone()) {
                     continue;
                 }
-                let Some(probe_ref) = ProbeRef::parse(dep_key) else {
+                let Some(svc) = services.get(&dependent.service) else {
                     continue;
                 };
-                // Read probe state + deps without holding mutable borrow
-                let (skip, svc_running, has_other_red) = {
-                    let Some(svc) = services.get(&probe_ref.service) else {
-                        continue;
-                    };
-                    let svc_running = matches!(svc.state, ServiceState::Running);
-                    let Some(probe) = svc.probes.get(&probe_ref.probe) else {
-                        continue;
-                    };
-                    // Skip Pending (already queued) and ProbeFailed (own failure)
-                    let skip = probe.state.is_pending() || probe.state.is_probe_failed();
-                    let has_other_red = probe.depends_on.iter().any(|dep| {
-                        dep.to_string() != current
-                            && services
-                                .get(&dep.service)
-                                .and_then(|s| s.probes.get(&dep.probe))
-                                .is_some_and(|p| p.state.is_red())
-                    });
-                    (skip, svc_running, has_other_red)
+                let Some(probe) = svc.probes.get(&dependent.probe) else {
+                    continue;
                 };
-
-                if skip || !svc_running {
+                if svc.state != ServiceState::Running
+                    || probe.state.is_pending()
+                    || probe.state.is_probe_failed()
+                {
                     continue;
                 }
-                if has_other_red {
-                    continue;
-                }
-
-                // Recover: mark Pending(DepRecovered)
-                let svc = services.get_mut(&probe_ref.service).unwrap();
-                let probe = svc.probes.get_mut(&probe_ref.probe).unwrap();
-                let prev = probe.state.clone();
-
-                // Invariant: recovery must not overwrite ProbeFailed
-                debug_assert!(
-                    !prev.is_probe_failed(),
-                    "recovery propagation tried to overwrite ProbeFailed on {}",
-                    dep_key
-                );
-
-                let new_state = ProbeState::Pending(crate::model::PendingReason::DepRecovered {
-                    dep: current_ref.clone(),
+                let other_red = probe.depends_on.iter().any(|dep| {
+                    *dep != current
+                        && services
+                            .get(&dep.service)
+                            .and_then(|s| s.probes.get(&dep.probe))
+                            .is_some_and(|p| p.state.is_red())
                 });
-                probe.state = new_state.clone();
-                tracing::debug!("prb [{dep_key}] → pending (dep {current} recovered)");
-                changes.push((probe_ref, new_state, prev));
+                if other_red {
+                    continue;
+                }
 
-                queue.push_back(dep_key.clone());
+                let recovered = ProbeState::Pending(PendingReason::DepRecovered {
+                    dep: current.clone(),
+                });
+                let probe = &mut services[&dependent.service].probes[&dependent.probe];
+                let prev = std::mem::replace(&mut probe.state, recovered.clone());
+                tracing::debug!("prb [{dependent}] → pending (dep {current} recovered)");
+                changes.push((dependent.clone(), recovered, prev));
+                queue.push_back(dependent.clone());
             }
         }
     }
@@ -363,16 +314,15 @@ impl DependencyGraph {
 
     pub fn health_closure(&self, roots: Vec<ProbeRef>) -> Vec<ProbeRef> {
         let mut queue = VecDeque::from(roots);
-        let mut seen = indexmap::IndexSet::new();
+        let mut seen = IndexSet::new();
         while let Some(probe) = queue.pop_front() {
-            let node = self.probe_to_node[&probe.to_string()];
+            let node = self.probe_to_node[&probe];
             if seen.insert(probe) {
-                for dep in self
-                    .depends_on_graph
-                    .neighbors_directed(node, petgraph::Incoming)
-                {
-                    queue.push_back(ProbeRef::parse(&self.depends_on_graph[dep]).unwrap());
-                }
+                queue.extend(
+                    self.depends_on_graph
+                        .neighbors_directed(node, Incoming)
+                        .map(|dep| self.depends_on_graph[dep].clone()),
+                );
             }
         }
         seen.into_iter().collect()
@@ -380,13 +330,12 @@ impl DependencyGraph {
 
     /// Set the initial health of running services in probe dependency order.
     pub fn initialize_probe_states(&self, services: &mut IndexMap<String, ServiceRuntime>) {
-        for key in self.probe_topo_order() {
-            let pr = ProbeRef::parse(key).unwrap();
+        for pr in &self.probe_topo_order {
             if services[&pr.service].state != ServiceState::Running {
                 continue;
             }
             services[&pr.service].probes[&pr.probe].state =
-                initial_probe_state(&pr, services, crate::model::PendingReason::Unchecked);
+                initial_probe_state(pr, services, PendingReason::Unchecked);
         }
     }
 }
@@ -396,7 +345,7 @@ impl DependencyGraph {
 pub(crate) fn initial_probe_state(
     pr: &ProbeRef,
     services: &IndexMap<String, ServiceRuntime>,
-    pending: crate::model::PendingReason,
+    pending: PendingReason,
 ) -> ProbeState {
     let probe = &services[&pr.service].probes[&pr.probe];
     match probe
@@ -404,7 +353,7 @@ pub(crate) fn initial_probe_state(
         .iter()
         .find(|dep| services[&dep.service].probes[&dep.probe].state.is_red())
     {
-        Some(dep) => ProbeState::Red(crate::model::RedReason::DepRed { dep: dep.clone() }),
+        Some(dep) => ProbeState::Red(RedReason::DepRed { dep: dep.clone() }),
         None => ProbeState::Pending(pending),
     }
 }
@@ -412,7 +361,7 @@ pub(crate) fn initial_probe_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PendingReason, RedReason, RuntimeState, ServiceState};
+    use crate::model::RuntimeState;
     use crate::testing::{DB_APP, config, dep_red, failed, green, runtime};
 
     /// web and app start after db, app also after redis. Their health
@@ -454,11 +403,15 @@ targets:
     probes: [app.ready, web.ready]
 "#;
 
+    fn pr(key: &str) -> ProbeRef {
+        ProbeRef::parse(key).unwrap()
+    }
+
     /// A failed check marks its probe red and propagates downstream, as
     /// `ops::apply_probe_result` does.
     fn fail(graph: &DependencyGraph, state: &mut RuntimeState, key: &str) {
         state.set(key, failed("connection refused"));
-        graph.propagate_pending(key, &mut state.services, &mut Vec::new());
+        graph.propagate_pending(&pr(key), &mut state.services, &mut Vec::new());
     }
 
     #[test]
@@ -475,10 +428,12 @@ targets:
     #[test]
     fn build_graph_valid() {
         let (graph, _) = runtime(DB_APP);
-        assert_eq!(
-            graph.probe_topo_order(),
-            ["db.port", "db.ready", "app.http", "app.ready"]
-        );
+        let order: Vec<_> = graph
+            .probe_topo_order()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(order, ["db.port", "db.ready", "app.http", "app.ready"]);
     }
 
     #[test]
@@ -653,7 +608,7 @@ targets:
         // Now db.port recovers to green → recovery propagation
         state.set("db.port", ProbeState::Green);
         let mut recovery = Vec::new();
-        graph.propagate_recovery("db.port", &mut state.services, &mut recovery);
+        graph.propagate_recovery(&pr("db.port"), &mut state.services, &mut recovery);
 
         // Reset app.http to Red(DepRed) — simulating dep chain still blocked
         state.set("app.http", dep_red("db.ready"));
@@ -661,7 +616,7 @@ targets:
         // Simulate db.ready also recovers
         state.set("db.ready", ProbeState::Green);
         let mut recovery2 = Vec::new();
-        graph.propagate_recovery("db.ready", &mut state.services, &mut recovery2);
+        graph.propagate_recovery(&pr("db.ready"), &mut state.services, &mut recovery2);
 
         // app.http was red → now pending (recovery propagation)
         assert!(state.probe("app.http").is_pending());
@@ -678,7 +633,7 @@ targets:
         let (graph, mut state) = green(DB_APP);
 
         let mut changes = Vec::new();
-        graph.propagate_recovery("db.port", &mut state.services, &mut changes);
+        graph.propagate_recovery(&pr("db.port"), &mut state.services, &mut changes);
 
         // Green dependents become pending — dep fluctuated, must re-verify
         assert!(state.probe("db.ready").is_pending());
@@ -691,7 +646,12 @@ targets:
         let order = graph.probe_topo_order();
 
         // Helper: position in topo order
-        let pos = |key: &str| order.iter().position(|k| k == key).unwrap_or(usize::MAX);
+        let pos = |key: &str| {
+            order
+                .iter()
+                .position(|k| k == &pr(key))
+                .unwrap_or(usize::MAX)
+        };
 
         // db.port before db.accepting (accepting depends on port)
         assert!(
@@ -735,15 +695,15 @@ targets:
 
         // Simulate: web restarted, web.http is now green, web.ready is green.
         // Only propagate from probes that are NOT green (none in this case).
-        let non_green: Vec<String> = state.services["web"]
+        let non_green: Vec<ProbeRef> = state.services["web"]
             .probes
-            .iter()
-            .filter(|(_, probe)| !probe.state.is_green())
-            .map(|(name, _)| format!("web.{name}"))
+            .values()
+            .filter(|probe| !probe.state.is_green())
+            .map(|probe| probe.probe_ref.clone())
             .collect();
         let mut changes = Vec::new();
-        for probe_key in &non_green {
-            graph.propagate_pending(probe_key, &mut state.services, &mut changes);
+        for probe in &non_green {
+            graph.propagate_pending(probe, &mut state.services, &mut changes);
         }
 
         // Nothing should change — all probes are green, no propagation needed.
@@ -759,7 +719,7 @@ targets:
         // web.http goes red — propagate pending
         state.set("web.http", ProbeState::Red(RedReason::Stopped));
         let mut changes = Vec::new();
-        graph.propagate_pending("web.http", &mut state.services, &mut changes);
+        graph.propagate_pending(&pr("web.http"), &mut state.services, &mut changes);
 
         // web.ready (depends on web.http, was green) → now RED (source is Red)
         assert!(state.probe("web.ready").is_red());
@@ -771,32 +731,38 @@ targets:
     }
 
     #[test]
-    fn reverse_depends_on_correct() {
+    fn dependents_are_the_direct_health_dependents() {
         let (graph, _) = runtime(DEMO);
+        let dependents = |key: &str| -> Vec<String> {
+            graph
+                .dependents(&pr(key))
+                .map(ToString::to_string)
+                .collect()
+        };
 
         // db.port → [db.accepting]
-        let rev = graph.reverse_depends_on("db.port");
+        let rev = dependents("db.port");
         assert!(rev.contains(&"db.accepting".to_string()));
         assert!(!rev.contains(&"web.http".to_string()));
 
         // db.ready → [web.http, app.init]
-        let rev = graph.reverse_depends_on("db.ready");
+        let rev = dependents("db.ready");
         assert!(rev.contains(&"web.http".to_string()));
         assert!(rev.contains(&"app.init".to_string()));
         assert!(!rev.contains(&"app.http".to_string())); // app.http depends on app.init, not db.ready
 
         // redis.ready → [app.http]
-        let rev = graph.reverse_depends_on("redis.ready");
+        let rev = dependents("redis.ready");
         assert!(rev.contains(&"app.http".to_string()));
         assert!(!rev.contains(&"web.http".to_string())); // web doesn't depend on redis
 
         // app.http → [app.ready]
-        let rev = graph.reverse_depends_on("app.http");
+        let rev = dependents("app.http");
         assert!(rev.contains(&"app.ready".to_string()));
         assert!(!rev.contains(&"web.ready".to_string())); // web.ready doesn't depend on app.http
 
         // web.http → [web.ready]
-        let rev = graph.reverse_depends_on("web.http");
+        let rev = dependents("web.http");
         assert!(rev.contains(&"web.ready".to_string()));
     }
 
@@ -810,7 +776,7 @@ targets:
         // web.http recovers to green → propagate_recovery
         state.set("web.http", ProbeState::Green);
         let mut changes = Vec::new();
-        graph.propagate_recovery("web.http", &mut state.services, &mut changes);
+        graph.propagate_recovery(&pr("web.http"), &mut state.services, &mut changes);
 
         // web.ready should be pending (depends on web.http)
         assert!(state.probe("web.ready").is_pending());
@@ -852,7 +818,7 @@ targets:
 
         state.set("app.init", ProbeState::Green);
         let mut changes = Vec::new();
-        graph.propagate_recovery("app.init", &mut state.services, &mut changes);
+        graph.propagate_recovery(&pr("app.init"), &mut state.services, &mut changes);
 
         assert!(
             state.probe("app.http").is_red(),
@@ -994,7 +960,7 @@ targets:
 
         // Propagate from db.port — should walk through db.ready (stopped) to reach app.http (running)
         let mut changes = Vec::new();
-        graph.propagate_pending("db.port", &mut state.services, &mut changes);
+        graph.propagate_pending(&pr("db.port"), &mut state.services, &mut changes);
 
         // app.http must be red — the propagation walked through stopped db.ready
         assert!(
@@ -1032,7 +998,7 @@ targets:
         // db.port recovers
         state.set("db.port", ProbeState::Green);
         let mut changes = Vec::new();
-        graph.propagate_recovery("db.port", &mut state.services, &mut changes);
+        graph.propagate_recovery(&pr("db.port"), &mut state.services, &mut changes);
 
         // app.http stays Red — db.ready is still Red(Stopped), recovery skipped stopped service
         assert!(
@@ -1059,7 +1025,7 @@ targets:
         state.services["db"].state = ServiceState::Stopped;
         state.set("db.port", ProbeState::Red(RedReason::Stopped));
         let mut changes = Vec::new();
-        graph.propagate_pending("db.port", &mut state.services, &mut changes);
+        graph.propagate_pending(&pr("db.port"), &mut state.services, &mut changes);
 
         assert_eq!(state.services["app"].run.as_ref(), Some(&run));
     }
@@ -1077,7 +1043,7 @@ targets:
 
         // db.ready recovers → propagate recovery
         let mut changes = Vec::new();
-        graph.propagate_recovery("db.ready", &mut state.services, &mut changes);
+        graph.propagate_recovery(&pr("db.ready"), &mut state.services, &mut changes);
 
         // app.http must STILL be Red(ProbeFailed) — recovery can't fix a probe's own failure
         assert!(

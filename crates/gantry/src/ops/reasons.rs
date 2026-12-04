@@ -1,13 +1,13 @@
 //! Human-readable reasons for red services and targets.
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
 use crate::model::{
     ProbeRef, ProbeState, RedReason, ServiceRuntime, ServiceState, SvcDisplayState, TargetState,
 };
 
 /// Compute human-readable reason for a non-green service.
-/// Shared by emit_svc_display_states, API routes, and state computation.
+/// Shared by the service events and the API view.
 pub fn compute_svc_reason(display: SvcDisplayState, svc: &ServiceRuntime) -> Option<String> {
     match (display, svc.state) {
         (SvcDisplayState::Red, ServiceState::Stopped) => Some("stopped".into()),
@@ -19,13 +19,10 @@ pub fn compute_svc_reason(display: SvcDisplayState, svc: &ServiceRuntime) -> Opt
                 Some(ProbeState::Red(RedReason::DepRed { dep })) => {
                     Some(format!("waiting for {}", dep.service))
                 }
-                _ => {
-                    if svc.readiness_probes().any(|p| p.state.is_pending()) {
-                        Some("probes pending".into())
-                    } else {
-                        None
-                    }
-                }
+                _ => svc
+                    .readiness_probes()
+                    .any(|p| p.state.is_pending())
+                    .then(|| "probes pending".into()),
             }
         }
         _ => None,
@@ -50,10 +47,7 @@ pub fn compute_svc_detail(display: SvcDisplayState, svc: &ServiceRuntime) -> Opt
 
 /// Walk a red probe's DepRed chain to find the root cause and produce a
 /// human-readable reason for the target display.
-pub fn target_reason(
-    probe: &ProbeRef,
-    services: &IndexMap<String, ServiceRuntime>,
-) -> Option<String> {
+fn target_reason(probe: &ProbeRef, services: &IndexMap<String, ServiceRuntime>) -> Option<String> {
     let mut current = probe.clone();
     // Follow DepRed chain (bounded to avoid infinite loops)
     for _ in 0..50 {
@@ -88,27 +82,21 @@ pub fn compute_target_reasons(
     target_state: &TargetState,
     services: &IndexMap<String, ServiceRuntime>,
 ) -> Vec<String> {
-    if let TargetState::Red {
+    let TargetState::Red {
         probes,
         dep_targets,
     } = target_state
-    {
-        let mut reasons: Vec<String> = Vec::new();
-        for dt in dep_targets {
-            let r = format!("target {dt} red");
-            if !reasons.contains(&r) {
-                reasons.push(r);
-            }
-        }
-        for probe in probes {
-            if let Some(r) = target_reason(probe, services)
-                && !reasons.contains(&r)
-            {
-                reasons.push(r);
-            }
-        }
-        reasons
-    } else {
-        vec![]
-    }
+    else {
+        return Vec::new();
+    };
+    let reasons: IndexSet<String> = dep_targets
+        .iter()
+        .map(|dt| format!("target {dt} red"))
+        .chain(
+            probes
+                .iter()
+                .filter_map(|probe| target_reason(probe, services)),
+        )
+        .collect();
+    reasons.into_iter().collect()
 }

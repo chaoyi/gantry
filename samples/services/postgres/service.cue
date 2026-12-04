@@ -1,8 +1,12 @@
+// A reusable service: a definition that a setup unifies with its own
+// values, as in `postgres.#Postgres & {config: password: "devpass"}`.
 package postgres
 
 import "github.com/chaoyi/gantry"
 
 #Postgres: gantry.#Service & {
+	// The template's parameters. `*` marks a default; a field without one,
+	// like password, must be set by the setup.
 	config: {
 		port:     int | *5432
 		password: string
@@ -17,6 +21,7 @@ import "github.com/chaoyi/gantry"
 
 	ports: ["\(config.port)"]
 
+	// No "ready" here: gantry adds it, passing when both of these pass.
 	probes: {
 		port: {
 			probe: {type: "tcp", port: config.port}

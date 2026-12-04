@@ -10,10 +10,9 @@ use tower::ServiceExt;
 
 use super::AppState;
 use super::routes::router;
-use crate::config::GantryConfig;
-use crate::docker::DockerClient;
 use crate::events::Event;
-use crate::model::{ProbeFailure, ProbeRef, ProbeState, RedReason, ServiceState};
+use crate::model::ServiceState;
+use crate::testing::{dep_red, failed};
 
 const CONFIG: &str = r#"
 services:
@@ -37,7 +36,7 @@ targets:
 const BUSY: &str = "converge all";
 
 fn app_state() -> Arc<AppState> {
-    AppState::new(GantryConfig::parse(CONFIG).unwrap(), DockerClient::dummy()).unwrap()
+    crate::testing::app_state(CONFIG)
 }
 
 fn get(uri: &str) -> Request<Body> {
@@ -46,6 +45,14 @@ fn get(uri: &str) -> Request<Body> {
 
 fn post(uri: &str) -> Request<Body> {
     Request::post(uri).body(Body::empty()).unwrap()
+}
+
+/// A JSON body posted to `/api/message`.
+fn message(json: impl Into<Body>) -> Request<Body> {
+    Request::post("/api/message")
+        .header("content-type", "application/json")
+        .body(json.into())
+        .unwrap()
 }
 
 fn with_header(mut request: Request<Body>, name: &'static str, value: &str) -> Request<Body> {
@@ -86,23 +93,10 @@ fn error_of(body: &Value) -> &str {
         .unwrap_or_else(|| panic!("no error in {body}"))
 }
 
-async fn activate_targets(state: &AppState) {
-    for target in state.runtime.write().await.targets.values_mut() {
-        target.activated = true;
-    }
-}
-
 async fn all_green(state: &AppState) {
     let mut runtime = state.runtime.write().await;
-    for svc in runtime.services.values_mut() {
-        svc.state = ServiceState::Running;
-        for probe in svc.probes.values_mut() {
-            probe.state = ProbeState::Green;
-        }
-    }
-    for target in runtime.targets.values_mut() {
-        target.activated = true;
-    }
+    runtime.all_green();
+    runtime.activate_targets();
 }
 
 // ── Discovery ─────────────────────────────────────────────────────────
@@ -207,7 +201,7 @@ async fn status_treats_unneeded_services_and_inactive_targets_as_healthy() {
 #[tokio::test]
 async fn status_is_unhealthy_while_a_needed_service_is_down() {
     let state = app_state();
-    activate_targets(&state).await;
+    state.runtime.write().await.activate_targets();
     let (_, body) = send(&state, get("/api/status")).await;
     assert_eq!(body["healthy"], false);
     assert_eq!(
@@ -312,7 +306,7 @@ async fn graph_lists_topology_and_state() {
 #[tokio::test]
 async fn graph_reports_reasons_and_runtime_detail_when_present() {
     let state = app_state();
-    activate_targets(&state).await;
+    state.runtime.write().await.activate_targets();
     state.runtime.write().await.services["db"].runtime_detail = Some("container not found".into());
     let (_, body) = send(&state, get("/api/graph")).await;
     let db = &body["services"][0];
@@ -332,17 +326,12 @@ async fn service_detail_includes_probe_evidence() {
         let db = &mut runtime.services["db"];
         db.state = ServiceState::Running;
         let port = &mut db.probes["port"];
-        port.state = ProbeState::Red(RedReason::ProbeFailed(ProbeFailure {
-            error: "connection refused".into(),
-            duration_ms: 12,
-        }));
+        port.state = failed("connection refused");
         port.last_error = Some("connection refused".into());
         port.last_probe_ms = Some(12);
         let app = &mut runtime.services["app"];
         app.state = ServiceState::Running;
-        app.probes["http"].state = ProbeState::Red(RedReason::DepRed {
-            dep: ProbeRef::new("db", "port"),
-        });
+        app.probes["http"].state = dep_red("db.port");
     }
     let (status, db) = send(&state, get("/api/service/db")).await;
     assert_eq!(status, StatusCode::OK);
@@ -393,7 +382,7 @@ async fn target_detail_names_root_causes() {
         json!({"app": {"state": "stopped"}, "db": {"state": "stopped"}})
     );
 
-    activate_targets(&state).await;
+    state.runtime.write().await.activate_targets();
     let (_, body) = send(&state, get("/api/target/all")).await;
     assert_eq!(body["state"], "red");
     assert!(!body["reasons"].as_array().unwrap().is_empty());
@@ -484,19 +473,12 @@ async fn cross_origin_post_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(keys(&body), ["error"]);
 
-    let message = with_header(
-        with_header(
-            Request::post("/api/message")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"text":"hi"}"#))
-                .unwrap(),
-            "host",
-            "localhost:9090",
-        ),
+    let request = with_header(
+        with_header(message(r#"{"text":"hi"}"#), "host", "localhost:9090"),
         "origin",
         "null",
     );
-    let (status, _) = send(&state, message).await;
+    let (status, _) = send(&state, request).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(state.events.subscribe_with_history().0.events.is_empty());
 }
@@ -552,13 +534,7 @@ async fn framework_errors_have_json_bodies() {
     let cases = [
         (get("/api/nope"), StatusCode::NOT_FOUND),
         (get("/api/stop/service/db"), StatusCode::METHOD_NOT_ALLOWED),
-        (
-            Request::post("/api/message")
-                .header("content-type", "application/json")
-                .body(Body::from("{"))
-                .unwrap(),
-            StatusCode::BAD_REQUEST,
-        ),
+        (message("{"), StatusCode::BAD_REQUEST),
     ];
     for (request, expected) in cases {
         let uri = request.uri().clone();
@@ -579,11 +555,7 @@ async fn framework_errors_have_json_bodies() {
 #[tokio::test]
 async fn message_is_posted_to_the_event_stream() {
     let state = app_state();
-    let request = Request::post("/api/message")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"text":"checkpoint"}"#))
-        .unwrap();
-    let (status, body) = send(&state, request).await;
+    let (status, body) = send(&state, message(r#"{"text":"checkpoint"}"#)).await;
     assert_eq!((status, body), (StatusCode::OK, json!({"ok": true})));
     let history = state.events.subscribe_with_history().0.events;
     assert_eq!(history.len(), 1);
@@ -594,12 +566,7 @@ async fn message_is_posted_to_the_event_stream() {
 #[tokio::test]
 async fn an_oversized_message_is_a_400_and_not_retained() {
     let state = app_state();
-    let post = |text: String| {
-        Request::post("/api/message")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "text": text }).to_string()))
-            .unwrap()
-    };
+    let post = |text: String| message(json!({ "text": text }).to_string());
     let (status, _) = send(&state, post("x".repeat(4096))).await;
     assert_eq!(status, StatusCode::OK);
     let (status, body) = send(&state, post("x".repeat(4097))).await;
@@ -614,7 +581,7 @@ async fn an_oversized_message_is_a_400_and_not_retained() {
 #[tokio::test]
 async fn snapshot_carries_state_history_and_current_op() {
     let state = app_state();
-    activate_targets(&state).await;
+    state.runtime.write().await.activate_targets();
     state.events.emit(Event::message("first"));
     let start = Event::op_start("converge", "all");
     let Event::OpStart { ts: started, .. } = start else {

@@ -9,42 +9,7 @@ impl Request<'_> {
         error: Option<String>,
         expired: bool,
     ) -> OpResponse {
-        // An expired or interrupted request owns no active probes after its
-        // futures are dropped. Preserve completed observations and clear pulsing
-        // checks only if the same run still owns them.
-        for (pr, check) in &self.checks {
-            if let Check::Checking(generation) = check {
-                if expired {
-                    let mut outcome = ProbeOutcome::immediate(ProbeResult::Failed {
-                        error: format!("request timeout checking {pr}"),
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    });
-                    outcome.generation = *generation;
-                    crate::ops::apply_probe_result(self.state, pr, &outcome, &mut self.statuses)
-                        .await;
-                } else {
-                    let mut runtime = self.state.runtime.write().await;
-                    let services = &mut runtime.services;
-                    let svc = &services[&pr.service];
-                    if svc.state == ServiceState::Running
-                        && svc.generation == *generation
-                        && matches!(
-                            svc.probes[&pr.probe].state,
-                            ProbeState::Pending(PendingReason::Reprobing)
-                        )
-                    {
-                        set_pending(
-                            self.state,
-                            services,
-                            pr,
-                            PendingReason::Unchecked,
-                            &mut self.statuses,
-                        );
-                    }
-                }
-            }
-        }
-
+        self.settle_checks(start, expired).await;
         crate::ops::emit_svc_display_states(self.state).await;
         let affected: Vec<_> = self.services.keys().map(String::as_str).collect();
         let mut failures = IndexSet::new();
@@ -62,50 +27,11 @@ impl Request<'_> {
             targets =
                 crate::ops::target_states_locked(self.state, services, current_targets, &affected);
             for (name, stage) in &self.services {
-                let why = match stage {
-                    Service::Unavailable(why) => Some(why.clone()),
-                    Service::NotRunning(status) => {
-                        let detail = services[name]
-                            .runtime_detail
-                            .as_deref()
-                            .map(|msg| format!(" ({msg})"))
-                            .unwrap_or_default();
-                        Some(format!("service {name} is {status}{detail}"))
-                    }
-                    Service::Inspect => Some(format!("{name} was not inspected")),
-                    Service::WaitingToStart { .. } => {
-                        let gates: Vec<_> = services[name]
-                            .start_after
-                            .iter()
-                            .filter(|dep| self.checks.get(*dep) != Some(&Check::Passed))
-                            .map(ToString::to_string)
-                            .collect();
-                        Some(format!(
-                            "{name} waiting for start_after {}",
-                            gates.join(", ")
-                        ))
-                    }
-                    Service::Starting { .. } => {
+                if let Some(why) = self.service_failure(name, stage, &services[name]) {
+                    if let Service::Starting { .. } = stage {
                         // A start already sent cannot be recalled; Docker may finish it.
-                        let why = format!(
-                            "start of {name} was not confirmed; Docker may still complete it"
-                        );
                         self.actions.start_errors.insert(name.clone(), why.clone());
-                        Some(why)
                     }
-                    Service::Running { generation, run }
-                        if services[name].state != ServiceState::Running
-                            || services[name].generation != *generation
-                            || services[name].run.as_ref() != Some(run) =>
-                    {
-                        Some(changed_run(name, &services[name]))
-                    }
-                    Service::Running { .. } if self.verifying.contains(name) => Some(format!(
-                        "current Docker run of {name} was not verified before completion"
-                    )),
-                    Service::Running { .. } | Service::Released => None,
-                };
-                if let Some(why) = why {
                     not_green.insert(name.clone());
                     failures.insert(why);
                 }
@@ -118,52 +44,21 @@ impl Request<'_> {
                 let mut status = self
                     .statuses
                     .shift_remove(&key)
-                    .unwrap_or_else(|| ProbeStatus {
-                        state: display.into(),
-                        prev: display.into(),
-                        reason: probe.state.reason(),
-                        probe_ms: None,
-                        error: None,
-                        logs: None,
-                    });
+                    .unwrap_or_else(|| ProbeStatus::new(display, display, probe.state.reason()));
                 if *check == Check::Released {
                     statuses.insert(key, status);
                     continue;
                 }
                 if status.state != display {
-                    status.state = display.into();
-                    status.reason = probe.state.reason();
-                    status.probe_ms = None;
-                    status.logs = None;
-                    status.error = None;
+                    status.supersede(display, probe.state.reason());
                 }
                 if *check != Check::Passed || !probe.state.is_green() {
                     not_green.insert(pr.service.clone());
-                    let why = match check {
-                        Check::Failed(why) => Some(format!("{pr}: {why}")),
-                        Check::Checking(_) if expired => Some(format!("timeout checking {pr}")),
-                        Check::Waiting if svc.state == ServiceState::Running => probe
-                            .depends_on
-                            .iter()
-                            .find(|dep| self.checks.get(*dep) != Some(&Check::Passed))
-                            .map(|dep| format!("{pr} waiting for {dep}")),
-                        Check::Passed => Some(format!(
-                            "{pr}: {}",
-                            probe
-                                .state
-                                .reason()
-                                .unwrap_or_else(|| "health changed".into())
-                        )),
-                        _ => None,
-                    };
+                    let why = self.check_failure(pr, check, svc, expired);
                     if matches!(check, Check::Waiting | Check::Checking(_))
                         && status.state == "green"
                     {
-                        status.state = "pending".into();
-                        status.reason = Some("fresh check did not complete".into());
-                        status.probe_ms = None;
-                        status.logs = None;
-                        status.error = None;
+                        status.supersede("pending", Some("fresh check did not complete".into()));
                     }
                     if let Some(why) = why {
                         status.reason.get_or_insert(why.clone());
@@ -194,6 +89,113 @@ impl Request<'_> {
             actions: self.actions,
             probes: statuses,
             targets,
+        }
+    }
+
+    /// An expired or interrupted request owns no active probes after its
+    /// futures are dropped. Preserve completed observations and clear pulsing
+    /// checks only if the same run still owns them.
+    async fn settle_checks(&mut self, start: Instant, expired: bool) {
+        for (pr, check) in &self.checks {
+            if let Check::Checking(generation) = check {
+                if expired {
+                    let outcome = ProbeOutcome::immediate(ProbeResult::Failed {
+                        error: format!("request timeout checking {pr}"),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    });
+                    crate::ops::apply_probe_result(
+                        self.state,
+                        pr,
+                        *generation,
+                        &outcome,
+                        &mut self.statuses,
+                    )
+                    .await;
+                } else {
+                    let mut runtime = self.state.runtime.write().await;
+                    let services = &mut runtime.services;
+                    let svc = &services[&pr.service];
+                    if svc.state == ServiceState::Running
+                        && svc.generation == *generation
+                        && matches!(
+                            svc.probes[&pr.probe].state,
+                            ProbeState::Pending(PendingReason::Reprobing)
+                        )
+                    {
+                        set_pending(
+                            self.state,
+                            services,
+                            pr,
+                            PendingReason::Unchecked,
+                            &mut self.statuses,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why a required probe is not green, if the request can tell.
+    fn check_failure(
+        &self,
+        pr: &ProbeRef,
+        check: &Check,
+        svc: &ServiceRuntime,
+        expired: bool,
+    ) -> Option<String> {
+        let probe = &svc.probes[&pr.probe];
+        match check {
+            Check::Failed(why) => Some(format!("{pr}: {why}")),
+            Check::Checking(_) if expired => Some(format!("timeout checking {pr}")),
+            Check::Waiting if svc.state == ServiceState::Running => probe
+                .depends_on
+                .iter()
+                .find(|dep| self.checks.get(*dep) != Some(&Check::Passed))
+                .map(|dep| format!("{pr} waiting for {dep}")),
+            Check::Passed => Some(format!(
+                "{pr}: {}",
+                probe
+                    .state
+                    .reason()
+                    .unwrap_or_else(|| "health changed".into())
+            )),
+            _ => None,
+        }
+    }
+
+    /// Why a selected service keeps the request from succeeding, if it does.
+    fn service_failure(&self, name: &str, stage: &Service, svc: &ServiceRuntime) -> Option<String> {
+        match stage {
+            Service::Unavailable(why) => Some(why.clone()),
+            Service::NotRunning(status) => {
+                let detail = svc
+                    .runtime_detail
+                    .as_deref()
+                    .map(|msg| format!(" ({msg})"))
+                    .unwrap_or_default();
+                Some(format!("service {name} is {status}{detail}"))
+            }
+            Service::Inspect => Some(format!("{name} was not inspected")),
+            Service::WaitingToStart { .. } => {
+                let gates: Vec<_> = svc
+                    .start_after
+                    .iter()
+                    .filter(|dep| self.checks.get(*dep) != Some(&Check::Passed))
+                    .map(ToString::to_string)
+                    .collect();
+                Some(format!(
+                    "{name} waiting for start_after {}",
+                    gates.join(", ")
+                ))
+            }
+            Service::Starting { .. } => Some(format!(
+                "start of {name} was not confirmed; Docker may still complete it"
+            )),
+            Service::Running { .. } if stage.run_changed(svc) => Some(changed_run(name, svc)),
+            Service::Running { .. } if self.verifying.contains(name) => Some(format!(
+                "current Docker run of {name} was not verified before completion"
+            )),
+            Service::Running { .. } | Service::Released => None,
         }
     }
 }

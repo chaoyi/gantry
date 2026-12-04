@@ -9,19 +9,16 @@ const S = {
   graph: null,       // from /api/graph (static topology)
   services: {},      // name → { state, runtime, runtime_detail, reason, probes: { name → { state, reason } } }
   targets: {},       // name → { state, reason }
-  events: [],
-  selection: null,   // { type: 'probe'|'service'|'target', id }
+  selection: null,   // item reference: 'svc:x', 'probe:x.y' or 'tgt:x'
   layout: null,      // positions from ELK
   transform: { x: 0, y: 0, scale: 1 },
   userMoved: false,  // the user panned or zoomed since the last fit
-  autoScroll: true,
-  wsRetryDelay: 1000,
 };
 
 // ══════════════════════════════════════════════════════════════════════
 // CONSTANTS
 // ══════════════════════════════════════════════════════════════════════
-const CARD_W = 200, TARGET_W = 200;
+const CARD_W = 200;
 const HEADER_H = 46, PROBE_H = 22, CARD_PAD = 3;
 const NAME_Y = 20, STATUS_Y = 37, ANCHOR_Y = 15;   // header baselines and edge anchor
 const CHAR_W = 6.8;                                // approx. width of an 11px monospace glyph
@@ -51,27 +48,29 @@ function bracket(x, y1, y2) {
 function escHtml(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-function splitRef(ref) {
-  const i = ref.indexOf('.');
-  return i < 0 ? [ref, ''] : [ref.slice(0, i), ref.slice(i + 1)];
-}
-function refLabel(ref) { const [s, p] = splitRef(ref); return p === 'ready' ? s : ref; }
 function fmtMs(ms) {
   if (ms === null || ms === undefined) return '';
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
-function visibleProbes(svc) { return svc.probes.filter(c => c.name !== 'ready'); }
-function svcCardH(svc) { return HEADER_H + visibleProbes(svc).length * PROBE_H + CARD_PAD * 2; }
-function rowY(i) { return HEADER_H + CARD_PAD + i * PROBE_H; }
-function svcByName(name) { return S.graph?.services.find(s => s.name === name); }
-function tgtByName(name) { return S.graph?.targets.find(t => t.name === name); }
+// Fetch JSON from gantry. Never throws: `error` holds the server's own
+// message for a refusal, or says why there is no usable answer.
+async function request(url, init) {
+  let resp;
+  try {
+    resp = await fetch(url, init);
+  } catch {
+    return { status: 0, body: null, error: 'gantry is unreachable' };
+  }
+  const body = await resp.json().catch(() => null);
+  const error = !resp.ok ? body?.error || `HTTP ${resp.status}` : body === null ? 'empty response' : null;
+  return { status: resp.status, body, error };
+}
 
-// Configured probes of a target. Older servers send only the transitive list.
-function directProbesOf(tgt, tgtMap) {
-  if (Array.isArray(tgt.direct_probes)) return tgt.direct_probes;
-  const inherited = new Set();
-  for (const dep of (tgt.depends_on || [])) for (const p of (tgtMap[dep]?.probes || [])) inherited.add(p);
-  return tgt.probes.filter(p => !inherited.has(p));
+// Run the CSS animation that class `cls` gives `el` again from its start.
+function replayAnimation(el, cls) {
+  el.classList.remove(cls);
+  el.getBoundingClientRect();
+  el.classList.add(cls);
 }
 
 // Shorten an SVG text to maxW pixels, ending with an ellipsis.
@@ -91,20 +90,44 @@ function fitText(el, text, maxW) {
 }
 
 // ══════════════════════════════════════════════════════════════════════
-// STATE VOCABULARY — colours, marks, words
+// ITEM REFERENCES AND TOPOLOGY LOOKUPS
 // ══════════════════════════════════════════════════════════════════════
-const STATE_COLOR = { green: '#1fbf5f', red: '#ff6b6b', probing: '#88c0d0', pending: '#6b7790', stopped: '#4c566a' };
+// A probe reference as configured: 'service.probe'.
+function splitRef(ref) {
+  const i = ref.indexOf('.');
+  return i < 0 ? [ref, ''] : [ref.slice(0, i), ref.slice(i + 1)];
+}
+function refLabel(ref) { const [s, p] = splitRef(ref); return p === 'ready' ? s : ref; }
+// An item reference names what the UI selects, inspects and marks:
+// 'svc:NAME', 'probe:SERVICE.PROBE' or 'tgt:NAME'.
+function parseRef(ref) {
+  const i = ref.indexOf(':');
+  return [ref.slice(0, i), ref.slice(i + 1)];
+}
+const KIND_WORD = { svc: 'service', probe: 'probe', tgt: 'target' };
+// The item a configured probe reference stands for; `ready` stands for its service.
+function probeItem(ref) { const [s, p] = splitRef(ref); return p === 'ready' ? `svc:${s}` : `probe:${ref}`; }
+// The item an event is about. An operation or a message names a target or a service.
+function eventItem(category, e) {
+  if (category === 'service') return `svc:${e}`;
+  if (category === 'target') return `tgt:${e}`;
+  if (e.includes('.')) return `probe:${e}`;
+  return tgtByName(e) ? `tgt:${e}` : svcByName(e) ? `svc:${e}` : null;
+}
+// The graph card that shows an item.
+function cardOf(ref) { const [kind, id] = parseRef(ref); return kind === 'tgt' ? ref : `svc:${splitRef(id)[0]}`; }
+function svcByName(name) { return S.graph?.services.find(s => s.name === name); }
+function tgtByName(name) { return S.graph?.targets.find(t => t.name === name); }
+// A service's probes as its card and tree list them: all but the generated `ready`.
+function visibleProbes(svc) { return svc.probes.filter(c => c.name !== 'ready'); }
+
+// ══════════════════════════════════════════════════════════════════════
+// STATE VOCABULARY — marks and words (colours are in app.css)
+// ══════════════════════════════════════════════════════════════════════
 const STATE_WORD = { green: 'green', red: 'red', probing: 'checking', pending: 'pending', stopped: 'stopped', inactive: 'inactive' };
 
 function markKind(st) {
   return (st === 'green' || st === 'red' || st === 'probing' || st === 'pending') ? st : 'stopped';
-}
-function stateColor(st) { return STATE_COLOR[markKind(st)]; }
-function stateBgFill(st) {
-  if (st === 'green') return '#1f3330';
-  if (st === 'red') return '#43232b';
-  if (st === 'stopped' || st === 'inactive') return '#272b33';
-  return '#2e3440';
 }
 // A dependency that is not green, checking or pending blocks its dependent.
 function depState(st) { return (st === 'green' || st === 'probing' || st === 'pending') ? st : 'red'; }
@@ -151,21 +174,7 @@ function svcMarkState(name) {
   }
   return st;
 }
-function svcReason(name) {
-  const s = S.services[name];
-  if (!s || s.state !== 'red') return null;
-  if (s.reason) return s.reason;
-  if (s.reason === null) return null;
-  // Older servers omit service reasons from the WS snapshot; derive the same words.
-  if (s.runtime === 'stopped' || s.runtime === 'crashed') return s.runtime;
-  const svc = svcByName(name);
-  const readiness = (svc?.probes || []).filter(p => p.readiness !== false && p.name !== 'ready').map(p => s.probes[p.name] || {});
-  const red = readiness.find(p => p.state === 'red');
-  if (red?.reason?.startsWith('dep red: ')) return `waiting for ${splitRef(red.reason.slice(9))[0]}`;
-  if (red) return 'probe failed';
-  if (readiness.some(p => p.state === 'pending' || p.state === 'probing')) return 'probes pending';
-  return null;
-}
+function svcReason(name) { return svcState(name) === 'red' ? S.services[name].reason : null; }
 function svcStatusText(name) {
   const st = svcState(name);
   if (st === 'green') return 'ready';
@@ -184,8 +193,7 @@ function probeReason(svc, probe) {
   return S.services[svc]?.probes?.[probe]?.reason || null;
 }
 function refState(ref) {
-  const i = ref.indexOf(':');
-  const kind = ref.slice(0, i), id = ref.slice(i + 1);
+  const [kind, id] = parseRef(ref);
   if (kind === 'svc') return svcMarkState(id);
   if (kind === 'tgt') return targetState(id);
   const [s, p] = splitRef(id);
@@ -193,8 +201,7 @@ function refState(ref) {
 }
 // Short text shown beside a tree row; empty when the row is healthy.
 function refNote(ref) {
-  const i = ref.indexOf(':');
-  const kind = ref.slice(0, i), id = ref.slice(i + 1);
+  const [kind, id] = parseRef(ref);
   if (kind === 'svc') {
     const st = svcState(id);
     return st === 'green' ? '' : svcStatusText(id);
@@ -208,44 +215,24 @@ function refNote(ref) {
 // STATE MUTATIONS — all state changes go through these three functions
 // ══════════════════════════════════════════════════════════════════════
 
-// Initialize from /api/graph. Won't overwrite data already set by the WS snapshot.
+// A service's entry in S.services, from /api/graph or the WS snapshot;
+// `probes` lists [name, { state, reason }] pairs.
+function serviceRecord(d, probes) {
+  const rec = { state: d.state, runtime: d.runtime, runtime_detail: d.runtime_detail ?? null, reason: d.reason ?? null, probes: {} };
+  for (const [name, p] of probes) rec.probes[name] = { state: p.state, reason: p.reason ?? null };
+  return rec;
+}
+
+// State from /api/graph, for whatever the WS snapshot has not set yet.
 function initState(graph) {
-  for (const svc of graph.services) {
-    let cur = S.services[svc.name];
-    if (!cur) {
-      cur = S.services[svc.name] = {
-        state: svc.state, runtime: svc.runtime, runtime_detail: svc.runtime_detail ?? null,
-        reason: svc.reason ?? null, probes: {},
-      };
-    } else if (cur.reason === undefined && cur.state === svc.state) {
-      cur.reason = svc.reason ?? null;
-    }
-    for (const probe of svc.probes) {
-      if (!cur.probes[probe.name]) cur.probes[probe.name] = { state: probe.state, reason: probe.reason ?? null };
-    }
-  }
-  for (const tgt of graph.targets) {
-    if (!S.targets[tgt.name]) S.targets[tgt.name] = { state: tgt.state, reason: tgt.reason ?? null };
-  }
+  for (const svc of graph.services) S.services[svc.name] ??= serviceRecord(svc, svc.probes.map(p => [p.name, p]));
+  for (const tgt of graph.targets) S.targets[tgt.name] ??= { state: tgt.state, reason: tgt.reason ?? null };
 }
 
 // Bulk state from the WS snapshot.
 function applySnapshot(msg) {
-  for (const [name, d] of Object.entries(msg.services || {})) {
-    const probes = {};
-    for (const [pn, pd] of Object.entries(d.probes || {})) probes[pn] = { state: pd.state, reason: pd.reason ?? null };
-    S.services[name] = {
-      state: d.state, runtime: d.runtime, runtime_detail: d.runtime_detail ?? null,
-      reason: 'reason' in d ? d.reason : undefined, probes,
-    };
-  }
-  for (const [name, d] of Object.entries(msg.targets || {})) {
-    S.targets[name] = { state: d.state, reason: d.reason ?? null };
-  }
-}
-
-function targetEventReason(ev) {
-  return ev.data?.state === 'red' ? (ev.data.reason ?? null) : null;
+  for (const [name, d] of Object.entries(msg.services || {})) S.services[name] = serviceRecord(d, Object.entries(d.probes || {}));
+  for (const [name, d] of Object.entries(msg.targets || {})) S.targets[name] = { state: d.state, reason: d.reason ?? null };
 }
 
 // Incremental state from a single WS event.
@@ -272,21 +259,21 @@ function applyEvent(ev) {
     if (!s || !probe) return;
     s.probes[probe] = { state: d.display_state || d.state, reason: d.reason ?? null };
   } else if (ev.category === 'target') {
-    if (d.target) S.targets[d.target] = { state: d.state, reason: targetEventReason(ev) };
+    if (d.target) S.targets[d.target] = { state: d.state, reason: d.state === 'red' ? (d.reason ?? null) : null };
   }
 }
 
 // ══════════════════════════════════════════════════════════════════════
-// VIEW UPDATE — syncs SVG, tree and inspector marks to state
+// VIEW UPDATE — syncs the graph, tree and inspector to state
 // ══════════════════════════════════════════════════════════════════════
 function updateView() {
   if (!S.graph) return;
-  if (Graph.idx) updateGraph();
+  Graph.update();
   syncDomMarks($('left-panel'));
   syncDomMarks($('inspector'));
-  $('insp-mark').dataset.st = S.selection ? markKind(refState(selectionRef(S.selection))) : 'stopped';
 }
 
+// HTML marks and notes name their item in data-ref and data-note-ref.
 function syncDomMarks(root) {
   root.querySelectorAll('.mark[data-ref]').forEach(el => {
     const k = markKind(refState(el.dataset.ref));
@@ -304,80 +291,16 @@ function syncDomMarks(root) {
   });
 }
 
-function updateGraph() {
-  const G = Graph;
-  const setStatus = (key, text, st, tip) => {
-    G.each('status', key, el => { el.dataset.st = st; fitText(el, text, Number(el.dataset.maxw)); });
-    G.each('tip', key, el => { if (el.textContent !== tip) el.textContent = tip; });
-  };
-
-  for (const svc of S.graph.services) {
-    const st = svcState(svc.name);
-    const off = st === 'stopped';
-    const rec = S.services[svc.name] || {};
-    G.each('bg', svc.name, el => el.style.fill = stateBgFill(st));
-    G.each('mark', `svc:${svc.name}`, el => setSvgMark(el, svcMarkState(svc.name)));
-    const status = svcStatusText(svc.name);
-    const tip = [`${svc.name}: ${status}`, rec.runtime && rec.runtime !== 'running' ? `container ${rec.runtime}` : '', rec.runtime_detail || '']
-      .filter(Boolean).join('\n');
-    setStatus(`svc:${svc.name}`, status, svcMarkState(svc.name), tip);
-
-    for (const probe of visibleProbes(svc)) {
-      const ref = `${svc.name}.${probe.name}`;
-      const ps = off ? 'stopped' : probeState(svc.name, probe.name);
-      G.each('mark', `probe:${ref}`, el => setSvgMark(el, ps));
-      const reason = probeReason(svc.name, probe.name);
-      const tip = `${ref}: ${STATE_WORD[ps] || ps}${reason ? ` (${reason})` : ''}${probe.readiness === false ? `\n${TARGET_PROBE_HINT}` : ''}`;
-      G.each('tip', `probe:${ref}`, el => { if (el.textContent !== tip) el.textContent = tip; });
-      for (const dep of (probe.depends_on || [])) {
-        const [ds, dp] = splitRef(dep);
-        const dst = off ? 'stopped' : depState(effProbeState(ds, dp));
-        G.each('mark', `dep:${ref}:${dep}`, el => setSvgMark(el, dst));
-      }
-    }
-  }
-
-  for (const tgt of S.graph.targets) {
-    const ts = targetState(tgt.name);
-    const off = ts === 'inactive' || ts === 'stopped';
-    G.each('bg', `tgt:${tgt.name}`, el => el.style.fill = stateBgFill(ts));
-    G.each('mark', `tgt:${tgt.name}`, el => setSvgMark(el, ts));
-    const status = targetStatusText(tgt.name);
-    setStatus(`tgt:${tgt.name}`, status, ts, `${tgt.name}: ${status}`);
-    for (const dep of (tgt.depends_on || [])) {
-      G.each('mark', `tgt-dep:${tgt.name}:${dep}`, el => setSvgMark(el, off ? 'stopped' : depState(targetState(dep))));
-    }
-    for (const ref of tgt._direct) {
-      const [s, p] = splitRef(ref);
-      G.each('mark', `tgt-probe:${tgt.name}:${ref}`, el => setSvgMark(el, off ? 'stopped' : depState(effProbeState(s, p))));
-    }
-  }
-
-  // Edge colours: stroke by source state, animate active flows.
-  G.root.querySelectorAll('path[data-from]').forEach(edge => {
-    const from = edge.dataset.from, to = edge.dataset.to;
-    let srcSt;
-    if (from.startsWith('target:')) srcSt = targetState(from.slice(7));
-    else { const [s, c] = splitRef(from); srcSt = (s && c) ? probeState(s, c) : 'stopped'; }
-
-    let destSt = null;
-    if (to) {
-      if (to.startsWith('target:')) destSt = targetState(to.slice(7));
-      else if (to.includes('.')) { const [ds, dc] = splitRef(to); destSt = probeState(ds, dc); }
-      else destSt = svcState(to);
-    }
-    const isOff = (st) => st === 'stopped' || st === 'inactive';
-    const eff = (!(isOff(srcSt) && isOff(destSt)) && srcSt === 'stopped' && destSt && !isOff(destSt)) ? 'red' : srcSt;
-    edge.style.stroke = stateColor(eff);
-    edge.classList.remove('edge-pulse', 'edge-flow');
-    if (eff === 'green' && destSt && destSt !== 'green') edge.classList.add('edge-flow');
-    else if (eff === 'probing' || eff === 'pending') edge.classList.add('edge-pulse');
-  });
-}
-
 // ══════════════════════════════════════════════════════════════════════
 // LAYOUT (ELK.js powered)
 // ══════════════════════════════════════════════════════════════════════
+// Card geometry: a header, then one row per probe, dependency or target.
+function rowY(i) { return HEADER_H + CARD_PAD + i * PROBE_H; }
+function svcCardH(svc) { return HEADER_H + visibleProbes(svc).length * PROBE_H + CARD_PAD * 2; }
+// Row of a probe on its service card; -1 for `ready` and unknown probes,
+// whose edges attach to the card header.
+function probeRow(svc, probeName) { return svc ? visibleProbes(svc).findIndex(c => c.name === probeName) : -1; }
+
 const Layout = {
   async compute(graph) {
     const svcs = graph.services;
@@ -387,12 +310,10 @@ const Layout = {
     const tgtMap = {};
     for (const t of tgts) tgtMap[t.name] = t;
 
-    // Port of a probe reference: its row, or the header for `ready` and unknown probes.
     const portOf = (ref, side) => {
       const [s, p] = splitRef(ref);
-      const svc = svcMap[s];
-      if (!svc) return null;
-      return visibleProbes(svc).some(c => c.name === p) ? `${ref}.${side}` : `${s}.header.${side}`;
+      if (!svcMap[s]) return null;
+      return probeRow(svcMap[s], p) >= 0 ? `${ref}.${side}` : `${s}.header.${side}`;
     };
 
     // Services go through ELK; targets are positioned manually in a column.
@@ -449,7 +370,7 @@ const Layout = {
     const positions = {};
     let maxX = 0, svcMinY = Infinity, svcMaxY = -Infinity;
     for (const node of result.children) {
-      positions[node.id] = { x: node.x, y: node.y, w: node.width, h: node.height, type: 'service' };
+      positions[node.id] = { x: node.x, y: node.y, w: node.width, h: node.height };
       maxX = Math.max(maxX, node.x + node.width);
       svcMinY = Math.min(svcMinY, node.y);
       svcMaxY = Math.max(svcMaxY, node.y + node.height);
@@ -467,7 +388,7 @@ const Layout = {
     }
     for (const t of tgts) calcDepth(t.name);
 
-    const tgtH = (t) => HEADER_H + ((t.depends_on || []).length + t._direct.length) * PROBE_H + CARD_PAD * 2;
+    const tgtH = (t) => HEADER_H + ((t.depends_on || []).length + t.direct_probes.length) * PROBE_H + CARD_PAD * 2;
     const tgtCentroid = (t) => {
       const ys = (t.probes || []).map(p => positions[splitRef(p)[0]]).filter(Boolean).map(p => p.y + p.h / 2);
       return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : 0;
@@ -481,80 +402,66 @@ const Layout = {
     let y = (svcMinY + svcMaxY) / 2 - total / 2;
     for (const t of sorted) {
       const h = tgtH(t);
-      positions[`target:${t.name}`] = { x: maxX + 100, y, w: TARGET_W, h, type: 'target' };
+      positions[`target:${t.name}`] = { x: maxX + 100, y, w: CARD_W, h };
       y += h + NODE_GAP;
     }
     return positions;
-  },
-
-  probeAnchor(positions, svcName, probeIdx, side) {
-    const p = positions[svcName];
-    if (!p) return { x: 0, y: 0 };
-    return { x: side === 'left' ? p.x : p.x + p.w, y: p.y + rowY(probeIdx) + PROBE_H / 2 };
-  },
-  headerAnchor(positions, key, side) {
-    const p = positions[key];
-    if (!p) return { x: 0, y: 0 };
-    return { x: side === 'left' ? p.x : p.x + p.w, y: p.y + ANCHOR_Y };
   },
 };
 
 // ══════════════════════════════════════════════════════════════════════
 // GRAPH RENDERER
 // ══════════════════════════════════════════════════════════════════════
+// Every element that shows live state is bound at creation to the function
+// that brings it up to date; update() runs them all.
 const Graph = {
   root: null,
-  edgeGroup: null,
+  edgeGroup: null,   // edges behind the cards
+  fgGroup: null,     // the selected chain's edges, drawn over the cards
   nodeGroup: null,
-  fgGroup: null,
-  elements: {},
-  idx: null,   // kind → Map(key → [elements]) for marks, backgrounds, status lines, tooltips
+  cards: {},         // 'svc:x' or 'tgt:x' → card <g>
+  bindings: [],      // [element, sync(element)]
 
-  reg(kind, key, el) {
-    const m = this.idx[kind];
-    if (!m.has(key)) m.set(key, []);
-    m.get(key).push(el);
+  bind(el, sync) {
+    this.bindings.push([el, sync]);
     return el;
   },
-  each(kind, key, fn) { const l = this.idx[kind].get(key); if (l) l.forEach(fn); },
+
+  update() {
+    for (const [el, sync] of this.bindings) sync(el);
+  },
 
   render(graph, positions) {
     this.root = $('graph-root');
-    this.root.replaceChildren();
-    this.elements = {};
-    this.idx = { mark: new Map(), bg: new Map(), status: new Map(), tip: new Map() };
+    this.cards = {};
+    this.bindings = [];
     this.edgeGroup = svgEl('g', { id: 'edges' });
     this.nodeGroup = svgEl('g', { id: 'nodes' });
     this.fgGroup = svgEl('g', { id: 'fg' });
-    this.root.append(this.edgeGroup, this.nodeGroup, this.fgGroup);
+    this.root.replaceChildren(this.edgeGroup, this.nodeGroup, this.fgGroup);
 
     const svcMap = {};
     for (const s of graph.services) svcMap[s.name] = s;
-    const probeAnchorFor = (svcName, probeName, side) => {
-      const svc = svcMap[svcName];
-      const idx = svc ? visibleProbes(svc).findIndex(c => c.name === probeName) : -1;
-      if (idx < 0) return Layout.headerAnchor(positions, svcName, side);
-      return Layout.probeAnchor(positions, svcName, idx, side);
+    // A point on the left or right edge of a card: the middle of a row, or the header for row -1.
+    const at = (key, row, side) => {
+      const p = positions[key];
+      return { x: side === 'left' ? p.x : p.x + p.w, y: p.y + (row < 0 ? ANCHOR_Y : rowY(row) + PROBE_H / 2) };
     };
-    const edge = (from, to, cls, data) => {
-      this.edgeGroup.appendChild(svgEl('path', { d: bezier(from.x, from.y, to.x, to.y), class: cls,
-        'data-from': data.from, 'data-to': data.to, 'data-type': data.type }));
-    };
+    const out = (ref) => { const [s, p] = splitRef(ref); return at(s, probeRow(svcMap[s], p), 'right'); };
+    const curve = (a, b) => bezier(a.x, a.y, b.x, b.y);
+    const arc = (a, b) => bracket(a.x, a.y, b.y);
 
-    // Inter-service edges
+    // Between services: startup order to the header, health dependencies to the probe row.
     for (const svc of graph.services) {
       for (const ref of svc.start_after) {
-        const [depSvc, depProbe] = splitRef(ref);
-        if (!svcMap[depSvc]) continue;
-        edge(probeAnchorFor(depSvc, depProbe, 'right'), Layout.headerAnchor(positions, svc.name, 'left'),
-          'edge-start-after', { from: ref, to: svc.name, type: 'start_after' });
+        if (!svcMap[splitRef(ref)[0]]) continue;
+        this.edge(curve(out(ref), at(svc.name, -1, 'left')), 'edge-start-after', 'start_after', ref, svc.name);
       }
-      visibleProbes(svc).forEach((probe, ci) => {
+      visibleProbes(svc).forEach((probe, row) => {
         for (const ref of (probe.depends_on || [])) {
           const [depSvc, depProbe] = splitRef(ref);
           if (!depProbe || depSvc === svc.name || !svcMap[depSvc]) continue;
-          edge(probeAnchorFor(depSvc, depProbe, 'right'), Layout.probeAnchor(positions, svc.name, ci, 'left'),
-            'edge-depends-on', { from: ref, to: `${svc.name}.${probe.name}`, type: 'depends_on' });
+          this.edge(curve(out(ref), at(svc.name, row, 'left')), 'edge-depends-on', 'depends_on', ref, `${svc.name}.${probe.name}`);
         }
       });
     }
@@ -562,19 +469,25 @@ const Graph = {
     // Target edges: configured probes and dependency targets only. Targets
     // share one column, so a dependency between them is a bracket on the left.
     for (const tgt of graph.targets) {
-      const deps = tgt.depends_on || [];
-      const tp = positions[`target:${tgt.name}`];
-      const rowAnchor = (i) => ({ x: tp.x, y: tp.y + rowY(i) + PROBE_H / 2 });
-      deps.forEach((depName, di) => {
-        const from = Layout.headerAnchor(positions, `target:${depName}`, 'left'), to = rowAnchor(di);
-        this.edgeGroup.appendChild(svgEl('path', { d: bracket(from.x, from.y, to.y), class: 'edge-target-dep',
-          'data-from': `target:${depName}`, 'data-to': `target:${tgt.name}`, 'data-type': 'target-dep' }));
+      const key = `target:${tgt.name}`, deps = tgt.depends_on || [];
+      deps.forEach((dep, row) => {
+        this.edge(arc(at(`target:${dep}`, -1, 'left'), at(key, row, 'left')), 'edge-target-dep', 'target-dep', `target:${dep}`, key);
       });
-      tgt._direct.forEach((ref, ti) => {
-        const [depSvc, depProbe] = splitRef(ref);
-        if (!svcMap[depSvc]) return;
-        edge(probeAnchorFor(depSvc, depProbe, 'right'), rowAnchor(deps.length + ti),
-          'edge-target', { from: ref, to: `target:${tgt.name}`, type: 'target' });
+      tgt.direct_probes.forEach((ref, i) => {
+        if (!svcMap[splitRef(ref)[0]]) return;
+        this.edge(curve(out(ref), at(key, deps.length + i, 'left')), 'edge-target', 'target', ref, key);
+      });
+    }
+
+    // Within a service: a bracket on the card's left edge.
+    for (const svc of graph.services) {
+      visibleProbes(svc).forEach((probe, row) => {
+        for (const ref of (probe.depends_on || [])) {
+          const [depSvc, depProbe] = splitRef(ref);
+          const depRow = depSvc === svc.name ? probeRow(svc, depProbe) : -1;
+          if (depRow < 0) continue;
+          this.edge(arc(at(svc.name, depRow, 'left'), at(svc.name, row, 'left')), 'intra-arc', 'intra', ref, `${svc.name}.${probe.name}`);
+        }
       });
     }
 
@@ -585,113 +498,185 @@ const Graph = {
     Zoom.fit();
   },
 
-  // Card frame and two-line header (name, then state or reason).
-  card(cls, data, p, rx, key, bgKey, name, label, onSelect, onMenu) {
-    const g = svgEl('g', { class: cls, ...data, transform: `translate(${p.x},${p.y})`, tabindex: 0, role: 'button', 'aria-label': label });
-    this.nodeGroup.appendChild(g);   // attached first so text can be measured
-    g.addEventListener('contextmenu', (e) => { e.preventDefault(); onMenu(e, g); });
-    g.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(); }
+  // Show the selection `ref` and its chain: dim the cards outside it and draw
+  // its edges over the cards. Targets count as involved when they select a
+  // probe in `targetMatchProbes`.
+  highlight(ref, probeSet, targetMatchProbes) {
+    if (!this.root) return;
+    const involvedSvcs = new Set();
+    for (const c of probeSet) involvedSvcs.add(splitRef(c)[0]);
+    const involvedTgts = new Set();
+    for (const tgt of S.graph.targets) {
+      if (tgt.probes.some(c => targetMatchProbes.has(c))) involvedTgts.add(tgt.name);
+    }
+    const [kind, id] = parseRef(ref);
+    if (kind === 'tgt') involvedTgts.add(id);
+
+    const selected = cardOf(ref);
+    for (const [key, card] of Object.entries(this.cards)) {
+      const [k, name] = parseRef(key);
+      card.classList.toggle('selected', key === selected);
+      card.classList.toggle('dimmed', !(k === 'tgt' ? involvedTgts : involvedSvcs).has(name));
+    }
+    this.root.classList.add('focused');
+
+    this.root.querySelectorAll('.edge').forEach(path => {
+      const { from, to, type } = path.dataset;
+      let show = false;
+      if (type === 'start_after') show = probeSet.has(from) && involvedSvcs.has(to);
+      else if (type === 'depends_on' || type === 'intra') show = probeSet.has(from) && probeSet.has(to);
+      else if (type === 'target') show = probeSet.has(from) && involvedTgts.has(to.slice(7));
+      else if (type === 'target-dep') show = involvedTgts.has(from.slice(7)) && involvedTgts.has(to.slice(7));
+      (show ? this.fgGroup : this.edgeGroup).appendChild(path);
     });
-    g.appendChild(this.reg('bg', bgKey, svgEl('rect', { class: 'card-bg', width: p.w, height: p.h, rx, ry: rx,
-      fill: 'var(--card-bg)', stroke: 'var(--card-border)', 'stroke-width': 1, 'data-bg': bgKey })));
-    g.appendChild(svgEl('path', { d: `M0,${HEADER_H} V${rx} Q0,0 ${rx},0 H${p.w - rx} Q${p.w},0 ${p.w},${rx} V${HEADER_H} Z`, fill: '#1e222a40' }));
-    g.appendChild(this.reg('mark', key, newSvgMark(14, ANCHOR_Y, 4.5)));
+  },
+
+  clearHighlight() {
+    if (!this.root) return;
+    for (const card of Object.values(this.cards)) card.classList.remove('selected', 'dimmed');
+    this.root.classList.remove('focused');
+    this.fgGroup.querySelectorAll('.edge').forEach(path => this.edgeGroup.appendChild(path));
+  },
+
+  // An edge from `from` to `to`: a probe 'svc.probe', a service name or
+  // 'target:NAME'. It takes its source's state; a stopped source of a live
+  // dependent blocks it and shows red.
+  edge(d, cls, type, from, to) {
+    const end = (e) => e.startsWith('target:') ? targetState(e.slice(7))
+      : e.includes('.') ? probeState(...splitRef(e)) : svcState(e);
+    const path = svgEl('path', { d, class: `edge ${cls}`, 'data-type': type, 'data-from': from, 'data-to': to });
+    this.edgeGroup.appendChild(this.bind(path, el => {
+      const src = end(from), dest = end(to);
+      const st = src === 'stopped' && dest !== 'stopped' && dest !== 'inactive' ? 'red' : src;
+      el.dataset.st = markKind(st);
+      el.classList.toggle('edge-flow', st === 'green' && dest !== 'green');
+      el.classList.toggle('edge-pulse', st === 'probing' || st === 'pending');
+    }));
+  },
+
+  // A card for the item `ref` ('svc:x' or 'tgt:x'): its background follows
+  // state(), and a two-line header shows the name, then status() beside the
+  // item's mark. tip() is the header's tooltip.
+  card(ref, p, { cls, data, rx, label, state, status, tip }) {
+    const name = parseRef(ref)[1];
+    const g = svgEl('g', { class: `card ${cls}`, ...data, transform: `translate(${p.x},${p.y})`, tabindex: 0, role: 'button', 'aria-label': label });
+    this.nodeGroup.appendChild(g);   // attached first so text can be measured
+    this.cards[ref] = this.bind(g, el => { el.dataset.st = state(); });
+    g.addEventListener('contextmenu', (e) => { e.preventDefault(); ContextMenu.showFor(e, ref, g); });
+    g.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); Interaction.select(ref); }
+    });
+    g.appendChild(svgEl('rect', { class: 'card-bg', width: p.w, height: p.h, rx, ry: rx }));
+    g.appendChild(svgEl('path', { class: 'card-head', d: `M0,${HEADER_H} V${rx} Q0,0 ${rx},0 H${p.w - rx} Q${p.w},0 ${p.w},${rx} V${HEADER_H} Z` }));
+    g.appendChild(this.bind(newSvgMark(14, ANCHOR_Y, 4.5), m => setSvgMark(m, refState(ref))));
     const title = svgEl('text', { x: 26, y: NAME_Y, class: 'svc-header-text' });
     g.appendChild(title);
     fitText(title, name, p.w - 34);
-    g.appendChild(this.reg('status', key, svgEl('text', { x: 26, y: STATUS_Y, class: 'card-status', 'data-maxw': p.w - 34 })));
+    g.appendChild(this.bind(svgEl('text', { x: 26, y: STATUS_Y, class: 'card-status' }), el => {
+      el.dataset.st = refState(ref);
+      fitText(el, status(), p.w - 34);
+    }));
     const hit = svgEl('rect', { width: p.w, height: HEADER_H, class: 'header-hit' });
-    hit.appendChild(this.reg('tip', key, svgEl('title')));
-    hit.addEventListener('click', onSelect);
+    hit.appendChild(this.tip(tip));
+    hit.addEventListener('click', () => Interaction.select(ref));
     g.appendChild(hit);
     return g;
   },
 
-  rowHit(g, w, cy, tipKey, onClick, attrs) {
-    const hit = svgEl('rect', { x: 0, y: cy, width: w, height: PROBE_H, class: 'probe-hit', ...(attrs || {}) });
-    const tip = svgEl('title');
-    hit.appendChild(tipKey ? this.reg('tip', tipKey, tip) : tip);
-    hit.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
-    g.appendChild(hit);
-    return tip;
+  // A card row that selects the item `ref`, with a mark showing mark().
+  row(g, p, i, ref, mark, tip, attrs) {
+    const cy = rowY(i);
+    g.appendChild(this.bind(newSvgMark(14, cy + PROBE_H / 2, 3.5), m => setSvgMark(m, mark())));
+    const hit = svgEl('rect', { x: 0, y: cy, width: p.w, height: PROBE_H, class: 'probe-hit', ...attrs });
+    hit.appendChild(this.tip(tip));
+    hit.addEventListener('click', (e) => { e.stopPropagation(); Interaction.select(ref); });
+    return hit;   // appended by the caller after the row's text
+  },
+
+  // A tooltip: fixed text, or a function of the live state.
+  tip(text) {
+    const t = svgEl('title');
+    if (typeof text !== 'function') t.textContent = text;
+    else this.bind(t, el => { const s = text(); if (el.textContent !== s) el.textContent = s; });
+    return t;
+  },
+
+  text(g, x, y, cls, text, maxW, attrs) {
+    const t = g.appendChild(svgEl('text', { x, y, class: cls, ...attrs }));
+    if (maxW) fitText(t, text, maxW); else t.textContent = text;
+    return t;
   },
 
   renderService(svc, p) {
-    const g = this.card('svc-card', { 'data-svc': svc.name }, p, 6, `svc:${svc.name}`, svc.name, svc.name,
-      `Service ${svc.name}`, () => Interaction.selectService(svc.name), (e, el) => ContextMenu.showService(e, svc.name, el));
+    const name = svc.name;
+    const g = this.card(`svc:${name}`, p, {
+      cls: 'svc-card', data: { 'data-svc': name }, rx: 6, label: `Service ${name}`,
+      state: () => svcState(name),
+      status: () => svcStatusText(name),
+      tip: () => {
+        const rec = S.services[name] || {};
+        return [`${name}: ${svcStatusText(name)}`, rec.runtime && rec.runtime !== 'running' ? `container ${rec.runtime}` : '', rec.runtime_detail || '']
+          .filter(Boolean).join('\n');
+      },
+    });
+    // A stopped service's probes and their dependency marks show as stopped.
+    const off = () => svcState(name) === 'stopped';
 
-    const visProbes = visibleProbes(svc);
-    visProbes.forEach((probe, ci) => {
-      const cy = rowY(ci), mid = cy + PROBE_H / 2, ref = `${svc.name}.${probe.name}`;
-      g.appendChild(this.reg('mark', `probe:${ref}`, newSvgMark(14, mid, 3.5)));
-      const label = svgEl('text', { x: 26, y: mid + 4, class: probe.readiness === false ? 'probe-text event-only' : 'probe-text' });
-      label.textContent = probe.name;
-      g.appendChild(label);
+    visibleProbes(svc).forEach((probe, i) => {
+      const ref = `${name}.${probe.name}`, mid = rowY(i) + PROBE_H / 2;
+      const hit = this.row(g, p, i, `probe:${ref}`, () => effProbeState(name, probe.name), () => {
+        const ps = effProbeState(name, probe.name), reason = probeReason(name, probe.name);
+        return `${ref}: ${STATE_WORD[ps] || ps}${reason ? ` (${reason})` : ''}${probe.readiness === false ? `\n${TARGET_PROBE_HINT}` : ''}`;
+      }, { 'data-probe-hit': ref });
+      this.text(g, 26, mid + 4, probe.readiness === false ? 'probe-text event-only' : 'probe-text', probe.name);
 
       // Cross-service dependency marks, labelled when they fit.
-      const crossDeps = (probe.depends_on || []).filter(d => splitRef(d)[0] !== svc.name);
-      if (crossDeps.length) {
-        const labels = crossDeps.map(refLabel);
-        const available = p.w - 8 - (26 + probe.name.length * CHAR_W + 10);
-        const showLabels = labels.reduce((s, l) => s + l.length * CHAR_W + 14, 0) < available;
-        let dx = p.w - 8;
-        for (let di = crossDeps.length - 1; di >= 0; di--) {
-          if (showLabels) {
-            const t = svgEl('text', { x: dx, y: mid + 4, class: 'probe-dep-label', 'text-anchor': 'end' });
-            t.textContent = labels[di];
-            g.appendChild(t);
-            dx -= labels[di].length * CHAR_W + 8;
-          }
-          g.appendChild(this.reg('mark', `dep:${ref}:${crossDeps[di]}`, newSvgMark(dx, mid, 2.8)));
-          dx -= 10;
+      const crossDeps = (probe.depends_on || []).filter(d => splitRef(d)[0] !== name);
+      const labels = crossDeps.map(refLabel);
+      const available = p.w - 8 - (26 + probe.name.length * CHAR_W + 10);
+      const showLabels = labels.reduce((s, l) => s + l.length * CHAR_W + 14, 0) < available;
+      let dx = p.w - 8;
+      for (let di = crossDeps.length - 1; di >= 0; di--) {
+        if (showLabels) {
+          this.text(g, dx, mid + 4, 'probe-dep-label', labels[di], 0, { 'text-anchor': 'end' });
+          dx -= labels[di].length * CHAR_W + 8;
         }
+        const [ds, dp] = splitRef(crossDeps[di]);
+        g.appendChild(this.bind(newSvgMark(dx, mid, 2.8), m => setSvgMark(m, off() ? 'stopped' : depState(effProbeState(ds, dp)))));
+        dx -= 10;
       }
-      this.rowHit(g, p.w, cy, `probe:${ref}`, () => Interaction.selectProbe(ref), { 'data-probe-hit': ref });
+      g.appendChild(hit);
     });
-
-    // Intra-service dependency arcs: a bracket on the card's left edge.
-    const visIdx = {};
-    visProbes.forEach((c, i) => { visIdx[c.name] = i; });
-    visProbes.forEach((probe, ci) => {
-      for (const ref of (probe.depends_on || [])) {
-        const [depSvc, depProbe] = splitRef(ref);
-        const di = visIdx[depProbe];
-        if (depSvc !== svc.name || di === undefined) continue;
-        this.edgeGroup.appendChild(svgEl('path', {
-          d: bracket(p.x, p.y + rowY(di) + PROBE_H / 2, p.y + rowY(ci) + PROBE_H / 2),
-          class: 'intra-arc', 'data-from': ref, 'data-to': `${svc.name}.${probe.name}`, 'data-type': 'intra',
-        }));
-      }
-    });
-    this.elements[`svc:${svc.name}`] = g;
   },
 
   renderTarget(tgt, p) {
-    const g = this.card('target-card', { 'data-target': tgt.name }, p, 10, `tgt:${tgt.name}`, `tgt:${tgt.name}`, tgt.name,
-      `Target ${tgt.name}`, () => Interaction.selectTarget(tgt.name), (e, el) => ContextMenu.showTarget(e, tgt.name, el));
-    let row = 0;
-    for (const depName of (tgt.depends_on || [])) {
-      const cy = rowY(row++), mid = cy + PROBE_H / 2;
-      g.appendChild(this.reg('mark', `tgt-dep:${tgt.name}:${depName}`, newSvgMark(14, mid, 3.5)));
-      g.appendChild(svgEl('rect', { x: 24, y: mid - 7, width: 28, height: 14, rx: 2, fill: 'var(--card-border)' }));
-      g.appendChild(svgEl('text', { x: 38, y: mid + 4, class: 'target-badge', 'text-anchor': 'middle' })).textContent = 'TGT';
-      const t = svgEl('text', { x: 58, y: mid + 4, class: 'probe-text' });
-      g.appendChild(t);
-      fitText(t, depName, p.w - 64);
-      this.rowHit(g, p.w, cy, null, () => Interaction.selectTarget(depName)).textContent = `target ${depName}`;
+    const name = tgt.name;
+    const g = this.card(`tgt:${name}`, p, {
+      cls: 'target-card', data: { 'data-target': name }, rx: 10, label: `Target ${name}`,
+      state: () => targetState(name),
+      status: () => targetStatusText(name),
+      tip: () => `${name}: ${targetStatusText(name)}`,
+    });
+    // Each row shows whether it blocks the target; all show stopped while it is inactive.
+    const blocks = (st) => () => {
+      const ts = targetState(name);
+      return ts === 'inactive' || ts === 'stopped' ? 'stopped' : depState(st());
+    };
+    let i = 0;
+    for (const dep of (tgt.depends_on || [])) {
+      const mid = rowY(i) + PROBE_H / 2;
+      const hit = this.row(g, p, i++, `tgt:${dep}`, blocks(() => targetState(dep)), `target ${dep}`);
+      g.appendChild(svgEl('rect', { class: 'target-badge-bg', x: 24, y: mid - 7, width: 28, height: 14, rx: 2 }));
+      this.text(g, 38, mid + 4, 'target-badge', 'TGT', 0, { 'text-anchor': 'middle' });
+      this.text(g, 58, mid + 4, 'probe-text', dep, p.w - 64);
+      g.appendChild(hit);
     }
-    for (const ref of tgt._direct) {
-      const cy = rowY(row++), mid = cy + PROBE_H / 2;
-      const [s, pr] = splitRef(ref);
-      g.appendChild(this.reg('mark', `tgt-probe:${tgt.name}:${ref}`, newSvgMark(14, mid, 3.5)));
-      const t = svgEl('text', { x: 26, y: mid + 4, class: 'probe-text' });
-      g.appendChild(t);
-      fitText(t, refLabel(ref), p.w - 34);
-      const select = pr === 'ready' ? () => Interaction.selectService(s) : () => Interaction.selectProbe(ref);
-      this.rowHit(g, p.w, cy, null, select).textContent = ref;
+    for (const ref of tgt.direct_probes) {
+      const mid = rowY(i) + PROBE_H / 2;
+      const hit = this.row(g, p, i++, probeItem(ref), blocks(() => effProbeState(...splitRef(ref))), ref);
+      this.text(g, 26, mid + 4, 'probe-text', refLabel(ref), p.w - 34);
+      g.appendChild(hit);
     }
-    this.elements[`tgt:${tgt.name}`] = g;
   },
 };
 
@@ -775,7 +760,7 @@ const Zoom = {
       if (e.target === svg || e.target.id === 'graph-root') Interaction.clearSelection();
     });
     svg.addEventListener('contextmenu', (e) => {
-      if (e.target.closest('.svc-card, .target-card')) return;
+      if (e.target.closest('.card')) return;
       e.preventDefault();
       ContextMenu.show(e, 'all targets', Actions.all());
     });
@@ -793,14 +778,16 @@ const Zoom = {
 // TREE (LEFT PANEL)
 // ══════════════════════════════════════════════════════════════════════
 const Tree = {
-  expanded: new Set(),
+  expanded: new Set(),   // keys of open rows: 'svc:x' and 'tgt:x'
 
-  row({ key, cls, data, chevron, label, ref, badge, title }) {
+  // A row for the item `ref`. `key` identifies the row: a target's children
+  // are items that also have rows of their own.
+  row({ key, ref, cls, chevron, label, badge, title }) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = `tree-node${cls ? ` ${cls}` : ''}`;
     b.dataset.key = key;
-    Object.assign(b.dataset, data);
+    b.dataset.ref = ref;
     const chev = chevron === undefined ? '' : chevron === null ? '<span class="chevron-space"></span>'
       : `<span class="chevron${chevron ? ' open' : ''}" aria-hidden="true">&#9654;</span>`;
     b.innerHTML = `${chev}${markHtml(refState(ref), ref)}<span class="label">${escHtml(label)}</span>`
@@ -819,95 +806,86 @@ const Tree = {
     tt.replaceChildren();
 
     for (const svc of S.graph.services) {
-      const open = this.expanded.has(svc.name);
-      const node = this.row({ key: `svc:${svc.name}`, data: { svc: svc.name }, chevron: open, label: svc.name, ref: `svc:${svc.name}` });
-      node.addEventListener('click', () => {
-        if (this.expanded.has(svc.name)) this.expanded.delete(svc.name);
-        else this.expanded.add(svc.name);
-        this.render();
-        Interaction.selectService(svc.name);
-      });
-      node.addEventListener('contextmenu', (e) => { e.preventDefault(); ContextMenu.showService(e, svc.name, node); });
-      st.appendChild(node);
-
+      const key = `svc:${svc.name}`, open = this.expanded.has(key);
+      st.appendChild(this.row({ key, ref: key, chevron: open, label: svc.name }));
       const list = document.createElement('div');
       list.className = `tree-probes${open ? '' : ' collapsed'}`;
       for (const probe of visibleProbes(svc)) {
-        const ref = `${svc.name}.${probe.name}`;
-        const cn = this.row({ key: `probe:${ref}`, cls: 'probe-node', data: { probe: ref }, label: probe.name, ref: `probe:${ref}`,
-          title: probe.readiness === false ? TARGET_PROBE_HINT : '' });
-        cn.addEventListener('click', (e) => { e.stopPropagation(); Interaction.selectProbe(ref); });
-        cn.addEventListener('contextmenu', (e) => { e.preventDefault(); ContextMenu.showService(e, svc.name, cn); });
-        list.appendChild(cn);
+        const ref = `probe:${svc.name}.${probe.name}`;
+        list.appendChild(this.row({ key: ref, ref, cls: 'probe-node', label: probe.name,
+          title: probe.readiness === false ? TARGET_PROBE_HINT : '' }));
       }
       st.appendChild(list);
     }
 
     for (const tgt of S.graph.targets) {
-      const tgtKey = `tgt:${tgt.name}`;
-      const open = this.expanded.has(tgtKey);
-      const hasChildren = tgt._direct.length > 0 || (tgt.depends_on || []).length > 0;
-      const node = this.row({ key: tgtKey, cls: 'target-node', data: { target: tgt.name }, chevron: hasChildren ? open : null,
-        label: tgt.name, ref: tgtKey });
-      node.addEventListener('click', () => {
-        if (hasChildren) {
-          if (this.expanded.has(tgtKey)) this.expanded.delete(tgtKey);
-          else this.expanded.add(tgtKey);
-          this.render();
-        }
-        Interaction.selectTarget(tgt.name);
-      });
-      node.addEventListener('contextmenu', (e) => { e.preventDefault(); ContextMenu.showTarget(e, tgt.name, node); });
-      tt.appendChild(node);
-
+      const key = `tgt:${tgt.name}`, open = this.expanded.has(key);
+      const deps = tgt.depends_on || [];
+      const hasChildren = tgt.direct_probes.length > 0 || deps.length > 0;
+      tt.appendChild(this.row({ key, ref: key, cls: 'target-node', chevron: hasChildren ? open : null, label: tgt.name }));
       if (!hasChildren) continue;
       const children = document.createElement('div');
       children.className = `tree-probes${open ? '' : ' collapsed'}`;
-      for (const dep of (tgt.depends_on || [])) {
-        const dn = this.row({ key: `${tgtKey}>tgt:${dep}`, cls: 'probe-node target-node', data: { target: dep }, label: dep,
-          ref: `tgt:${dep}`, badge: 'TGT' });
-        dn.addEventListener('click', (e) => { e.stopPropagation(); Interaction.selectTarget(dep); });
-        children.appendChild(dn);
+      for (const dep of deps) {
+        children.appendChild(this.row({ key: `${key}>tgt:${dep}`, ref: `tgt:${dep}`, cls: 'probe-node target-node', label: dep, badge: 'TGT' }));
       }
-      for (const ref of tgt._direct) {
-        const [s, p] = splitRef(ref);
-        const cn = this.row({ key: `${tgtKey}>probe:${ref}`, cls: 'probe-node', data: { probe: ref }, label: refLabel(ref), ref: p === 'ready' ? `svc:${s}` : `probe:${ref}` });
-        cn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (p === 'ready') Interaction.selectService(s); else Interaction.selectProbe(ref);
-        });
-        children.appendChild(cn);
+      for (const probe of tgt.direct_probes) {
+        const ref = probeItem(probe);
+        children.appendChild(this.row({ key: `${key}>${ref}`, ref, cls: 'probe-node', label: refLabel(probe) }));
       }
       tt.appendChild(children);
     }
 
+    this.selectedRow()?.classList.add('selected');
     if (focusKey) document.querySelector(`#left-panel [data-key="${CSS.escape(focusKey)}"]`)?.focus();
-    updateView();
+    syncDomMarks($('left-panel'));
   },
 
-  syncSelection(sel, probeSet) {
-    document.querySelectorAll('#left-panel .tree-node.selected').forEach(n => n.classList.remove('selected'));
-    if (!sel) return;
+  // The selection's own row; a target lists items that also have one. A
+  // service's row stands for its ready probe, which has no row of its own.
+  selectedRow() {
+    if (!S.selection) return null;
+    const [kind, id] = parseRef(S.selection);
+    const key = kind === 'probe' ? probeItem(id) : S.selection;
+    return document.querySelector(`#left-panel [data-key="${CSS.escape(key)}"]`);
+  },
 
+  // Open the rows of the services and targets involved in the selection.
+  syncSelection(probeSet) {
     if (probeSet) {
-      const involved = new Set();
-      for (const c of probeSet) involved.add(splitRef(c)[0]);
-      for (const tgt of S.graph?.targets || []) {
-        if (tgt.probes.some(c => probeSet.has(c))) involved.add(`tgt:${tgt.name}`);
+      this.expanded = new Set();
+      for (const c of probeSet) this.expanded.add(`svc:${splitRef(c)[0]}`);
+      for (const tgt of S.graph.targets) {
+        if (tgt.probes.some(c => probeSet.has(c))) this.expanded.add(`tgt:${tgt.name}`);
       }
-      this.expanded = involved;
-      this.render();
     }
+    this.render();
+    this.selectedRow()?.scrollIntoView({ block: 'nearest' });
+  },
 
-    let q;
-    if (sel.type === 'service') q = `.tree-node[data-svc="${CSS.escape(sel.id)}"]`;
-    else if (sel.type === 'probe') q = `.tree-node[data-probe="${CSS.escape(sel.id)}"]`;
-    else if (sel.type === 'target') q = `.tree-node[data-target="${CSS.escape(sel.id)}"]`;
-    const el = q && document.querySelector(q);
-    if (el) {
-      el.classList.add('selected');
-      el.scrollIntoView({ block: 'nearest' });
-    }
+  init() {
+    const panel = $('left-panel');
+    // A click selects a row, which opens the rows involved; on the selected
+    // row it opens or closes that row instead. The second click of a
+    // double-click does nothing, so a double-clicked row stays open.
+    panel.addEventListener('click', (e) => {
+      const row = e.target.closest('.tree-node');
+      if (!row) return;
+      const key = row.dataset.key;
+      if (key === S.selection && row.hasAttribute('aria-expanded')) {
+        if (e.detail > 1) return;
+        if (!this.expanded.delete(key)) this.expanded.add(key);
+        this.render();
+      } else {
+        Interaction.select(row.dataset.ref);
+      }
+    });
+    panel.addEventListener('contextmenu', (e) => {
+      const row = e.target.closest('.tree-node');
+      if (!row) return;
+      e.preventDefault();
+      ContextMenu.showFor(e, row.dataset.ref, row);
+    });
   },
 };
 
@@ -917,28 +895,31 @@ const Tree = {
 const BADGE = { service: 'SVC', probe_state: 'PRB', probe: 'ATT', target: 'TGT', op: 'CMD', message: 'MSG' };
 
 const Events = {
+  follow: true,   // keep the newest event in view; off while the user reads further up
+
   append(ev) {
-    S.events.push(ev);
-    if (S.events.length > MAX_EVENTS) S.events.shift();
     const list = $('event-list');
-    const row = this.createRow(ev, false);
-    list.appendChild(row);
-    while (list.children.length > MAX_EVENTS) list.removeChild(list.firstChild);
-    this.applyFilter(row);
-    if (S.autoScroll) list.scrollTop = list.scrollHeight;
-    else if (row.style.display !== 'none') $('new-events-btn').hidden = false;
+    const item = this.createRow(ev, false);
+    list.appendChild(item);
+    while (list.children.length > MAX_EVENTS) list.firstChild.remove();
+    this.applyFilter([item]);
+    if (this.follow) this.scrollToEnd();
+    else if (!item.hidden) $('new-events-btn').hidden = false;
   },
 
   // Replace the list with the server's recent history (WS snapshot).
   replace(events) {
-    const list = $('event-list');
-    S.events = events.slice(-MAX_EVENTS);
     const frag = document.createDocumentFragment();
-    for (const ev of S.events) frag.appendChild(this.createRow(ev, true));
-    list.replaceChildren(frag);
-    this.applyFilterAll();
+    for (const ev of events.slice(-MAX_EVENTS)) frag.appendChild(this.createRow(ev, true));
+    $('event-list').replaceChildren(frag);
+    this.applyFilter();
+    this.scrollToEnd();
+  },
+
+  scrollToEnd() {
+    const list = $('event-list');
     list.scrollTop = list.scrollHeight;
-    S.autoScroll = true;
+    this.follow = true;
     $('new-events-btn').hidden = true;
   },
 
@@ -956,10 +937,12 @@ const Events = {
     return st ? `<span class="ind">${markHtml(st)}</span>` : '<span class="ind"></span>';
   },
 
+  // A row, or a row and its hidden detail lines in a wrapper.
   createRow(ev, replayed) {
     const row = document.createElement('div');
     row.className = `event-row${replayed ? ' replayed' : ''}`;
     row.dataset.category = ev.category;
+    row.dataset.entity = ev.entity || '';
     row.dataset.level = ev.level || 'info';
 
     const ts = new Date(ev.ts).toLocaleTimeString('en-GB', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -969,71 +952,63 @@ const Events = {
     row.innerHTML = `<span class="ts">${ts}</span><span class="badge badge-${escHtml(ev.category)}">${escHtml(badge)}</span>`
       + `${this.indicator(ev)}<span class="summary">${escHtml(ev.summary)}</span>`
       + (hasDetail ? '<button type="button" class="expand-btn" aria-expanded="false" title="Show detail">+</button>' : '');
-
-    row.addEventListener('click', () => {
-      const entity = ev.entity;
-      if (!entity) return;
-      const isTarget = !!tgtByName(entity);
-      if (entity.includes('.')) Interaction.selectProbe(entity);
-      else if (isTarget) Interaction.selectTarget(entity);
-      else if (svcByName(entity)) Interaction.selectService(entity);
-      else return;
-      // Flash the card
-      const card = Graph.elements[isTarget ? `tgt:${entity}` : `svc:${splitRef(entity)[0]}`];
-      const bg = card?.querySelector('[data-bg]');
-      if (!bg) return;
-      bg.style.transition = 'stroke 1.5s';
-      bg.style.stroke = '#a0a8b8';
-      setTimeout(() => {
-        bg.style.stroke = '';
-        setTimeout(() => { bg.style.transition = ''; Interaction.reapplySelectionStroke(); }, 1500);
-      }, 100);
-    });
-
     if (!hasDetail) return row;
+
     const detail = document.createElement('div');
     detail.className = 'event-detail';
     detail.textContent = ev.detail.join('\n');
-    const btn = row.querySelector('.expand-btn');
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const open = detail.classList.toggle('open');
-      btn.textContent = open ? '−' : '+';
-      btn.setAttribute('aria-expanded', String(open));
-    });
     const wrapper = document.createElement('div');
     wrapper.append(row, detail);
     return wrapper;
   },
 
-  applyFilter(el) {
+  // Show the items that pass the verbose toggle and the search text.
+  applyFilter(items = $('event-list').children) {
     const verbose = $('event-verbose').checked;
     const search = $('event-search').value.toLowerCase();
-    const items = el ? [el] : $('event-list').children;
     for (const item of items) {
       const row = item.classList.contains('event-row') ? item : item.querySelector('.event-row');
-      if (!row) continue;
-      const levelMatch = verbose || row.dataset.level !== 'debug';
-      const searchMatch = !search || (row.dataset.searchtext || '').includes(search);
-      item.style.display = levelMatch && searchMatch ? '' : 'none';
+      item.hidden = !((verbose || row.dataset.level !== 'debug') && (!search || row.dataset.searchtext.includes(search)));
     }
   },
 
-  applyFilterAll() { this.applyFilter(null); },
+  init() {
+    const list = $('event-list');
+    list.addEventListener('click', (e) => {
+      const btn = e.target.closest('.expand-btn');
+      if (btn) {
+        const open = btn.parentElement.nextElementSibling.classList.toggle('open');
+        btn.textContent = open ? '−' : '+';
+        btn.setAttribute('aria-expanded', String(open));
+        return;
+      }
+      const row = e.target.closest('.event-row');
+      const ref = row && eventItem(row.dataset.category, row.dataset.entity);
+      if (!ref) return;
+      Interaction.select(ref);
+      const card = Graph.cards[cardOf(ref)];
+      if (card) replayAnimation(card, 'flash');
+    });
+    list.addEventListener('scroll', () => {
+      this.follow = list.scrollTop + list.clientHeight >= list.scrollHeight - 10;
+      if (this.follow) $('new-events-btn').hidden = true;
+    });
+    $('new-events-btn').addEventListener('click', () => this.scrollToEnd());
+    $('event-verbose').addEventListener('change', () => this.applyFilter());
+    $('event-search').addEventListener('input', () => this.applyFilter());
+    $('event-clear').addEventListener('click', () => {
+      list.replaceChildren();
+      $('new-events-btn').hidden = true;
+    });
+  },
 };
 
 // ══════════════════════════════════════════════════════════════════════
-// INTERACTION (selection and highlighting)
+// INTERACTION (selection)
 // ══════════════════════════════════════════════════════════════════════
-function selectionRef(sel) {
-  if (sel.type === 'service') return `svc:${sel.id}`;
-  if (sel.type === 'target') return `tgt:${sel.id}`;
-  return `probe:${sel.id}`;
-}
-
 const Interaction = {
-  depForward: {},   // probe → [probes it depends_on]
-  depReverse: {},   // probe → [probes that depend on it]
+  depForward: {},   // probe → [probes it depends on or starts after]
+  depReverse: {},   // probe → [probes that depend on it or start after it]
 
   buildIndex(graph) {
     this.depForward = {};
@@ -1054,105 +1029,39 @@ const Interaction = {
     }
   },
 
-  walkUp(probeId, visited) {
-    if (visited.has(probeId)) return;
-    visited.add(probeId);
-    for (const dep of (this.depForward[probeId] || [])) this.walkUp(dep, visited);
-  },
-  walkDown(probeId, visited) {
-    if (visited.has(probeId)) return;
-    visited.add(probeId);
-    for (const dep of (this.depReverse[probeId] || [])) this.walkDown(dep, visited);
-  },
-  collectChain(seeds) {
-    const up = new Set(), down = new Set();
-    for (const s of seeds) this.walkUp(s, up);
-    for (const s of seeds) this.walkDown(s, down);
-    return new Set([...up, ...down]);
+  // Every probe reachable from `seeds` along `edges`.
+  reach(seeds, edges) {
+    const seen = new Set();
+    const visit = (p) => {
+      if (seen.has(p)) return;
+      seen.add(p);
+      for (const next of (edges[p] || [])) visit(next);
+    };
+    seeds.forEach(visit);
+    return seen;
   },
 
-  selectProbe(probeId) {
+  // Select an item: highlight the probes it needs and, for a service or a
+  // probe, those that need it; open its rows in the tree and inspect it.
+  select(ref) {
     if (!S.graph) return;
-    S.selection = { type: 'probe', id: probeId };
-    const chain = this.collectChain([probeId]);
-    this.highlight(chain, new Set([probeId]));
-    Tree.syncSelection(S.selection, chain);
-    Inspector.show();
-  },
-
-  selectService(svcName) {
-    const svc = svcByName(svcName);
-    if (!svc) return;
-    S.selection = { type: 'service', id: svcName };
-    const ownProbes = new Set(svc.probes.map(c => `${svcName}.${c.name}`));
-    const chain = this.collectChain([...ownProbes]);
-    this.highlight(chain, ownProbes);
-    Tree.syncSelection(S.selection, chain);
-    Inspector.show();
-  },
-
-  selectTarget(tgtName) {
-    const tgt = tgtByName(tgtName);
-    if (!tgt) return;
-    S.selection = { type: 'target', id: tgtName };
-    const chain = new Set();
-    for (const s of tgt.probes) this.walkUp(s, chain);
-    this.highlight(chain, chain);
-    Tree.syncSelection(S.selection, chain);
+    const [kind, id] = parseRef(ref);
+    const seeds = kind === 'svc' ? svcByName(id)?.probes.map(p => `${id}.${p.name}`)
+      : kind === 'tgt' ? tgtByName(id)?.probes : [id];
+    if (!seeds) return;
+    S.selection = ref;
+    const chain = this.reach(seeds, this.depForward);
+    if (kind !== 'tgt') this.reach(seeds, this.depReverse).forEach(p => chain.add(p));
+    Graph.highlight(ref, chain, kind === 'tgt' ? chain : new Set(seeds));
+    Tree.syncSelection(chain);
     Inspector.show();
   },
 
   clearSelection() {
     S.selection = null;
-    if (Graph.root) {
-      Object.values(Graph.elements).forEach(el => { el.style.opacity = ''; });
-      Graph.root.querySelectorAll('[data-bg]').forEach(el => { el.style.stroke = ''; el.style.strokeWidth = ''; });
-      Graph.fgGroup.querySelectorAll('path').forEach(el => Graph.edgeGroup.appendChild(el));
-      Graph.edgeGroup.querySelectorAll('path').forEach(el => { el.style.opacity = ''; });
-    }
+    Graph.clearHighlight();
     Tree.syncSelection(null);
     Inspector.hide();
-  },
-
-  reapplySelectionStroke() {
-    if (!S.selection || !Graph.idx) return;
-    const key = S.selection.type === 'target' ? `tgt:${S.selection.id}` : splitRef(S.selection.id)[0];
-    Graph.each('bg', key, bg => { bg.style.stroke = 'var(--accent)'; bg.style.strokeWidth = '1.5'; });
-  },
-
-  highlight(probeSet, targetMatchProbes) {
-    if (!Graph.root) return;
-    const involvedSvcs = new Set();
-    for (const c of probeSet) involvedSvcs.add(splitRef(c)[0]);
-    const involvedTgts = new Set();
-    for (const tgt of S.graph.targets) {
-      if (tgt.probes.some(c => targetMatchProbes.has(c))) involvedTgts.add(tgt.name);
-    }
-    if (S.selection?.type === 'target') involvedTgts.add(S.selection.id);
-
-    Graph.root.querySelectorAll('[data-bg]').forEach(el => { el.style.stroke = ''; el.style.strokeWidth = ''; });
-    this.reapplySelectionStroke();
-
-    for (const svc of S.graph.services) {
-      const el = Graph.elements[`svc:${svc.name}`];
-      if (el) el.style.opacity = involvedSvcs.has(svc.name) ? '1' : '0.15';
-    }
-    for (const tgt of S.graph.targets) {
-      const el = Graph.elements[`tgt:${tgt.name}`];
-      if (el) el.style.opacity = involvedTgts.has(tgt.name) ? '1' : '0.15';
-    }
-
-    Graph.root.querySelectorAll('path[data-type]').forEach(path => {
-      const from = path.dataset.from, to = path.dataset.to, type = path.dataset.type;
-      let show = false;
-      if (type === 'start_after') show = probeSet.has(from) && involvedSvcs.has(to);
-      else if (type === 'depends_on' || type === 'intra') show = probeSet.has(from) && probeSet.has(to);
-      else if (type === 'target') show = probeSet.has(from) && involvedTgts.has(to.slice(7));
-      else if (type === 'target-dep') show = involvedTgts.has(from.slice(7)) && involvedTgts.has(to.slice(7));
-      path.style.opacity = show ? '0.9' : '0.06';
-      if (show) Graph.fgGroup.appendChild(path);
-      else Graph.edgeGroup.appendChild(path);
-    });
   },
 };
 
@@ -1161,24 +1070,17 @@ const Interaction = {
 // ══════════════════════════════════════════════════════════════════════
 const Actions = {
   service(name) {
-    return [
-      { id: 'start', label: 'Start', run: () => API.startService(name) },
-      { id: 'stop', label: 'Stop', danger: true, run: () => API.stopService(name) },
-      { id: 'restart', label: 'Restart', run: () => API.restartService(name) },
-      { sep: true },
-      { id: 'reprobe', label: 'Reprobe', run: () => API.reprobeService(name) },
-    ];
+    const item = (op, label, danger) => ({ id: op, label, danger, run: () => API.run(op, 'service', name) });
+    return [item('start', 'Start'), item('stop', 'Stop', true), item('restart', 'Restart'), { sep: true }, item('reprobe', 'Reprobe')];
   },
   target(name) {
-    return [
-      { id: 'converge', label: 'Converge', run: () => API.convergeTarget(name) },
-      { id: 'reprobe', label: 'Reprobe', run: () => API.reprobeTarget(name) },
-    ];
+    const item = (op, label) => ({ id: op, label, run: () => API.run(op, 'target', name) });
+    return [item('converge', 'Converge'), item('reprobe', 'Reprobe')];
   },
   all() {
-    const items = (S.graph?.targets || []).map(t => ({ id: `converge:${t.name}`, label: `Converge ${t.name}`, run: () => API.convergeTarget(t.name) }));
+    const items = (S.graph?.targets || []).map(t => ({ id: `converge:${t.name}`, label: `Converge ${t.name}`, run: () => API.run('converge', 'target', t.name) }));
     if (items.length) items.push({ sep: true });
-    items.push({ id: 'reprobe-all', label: 'Reprobe all', run: () => API.reprobeAll() });
+    items.push({ id: 'reprobe-all', label: 'Reprobe all', run: () => API.run('reprobe', null, 'all') });
     return items;
   },
 };
@@ -1187,16 +1089,14 @@ const Actions = {
 // INSPECTOR (top of the right panel)
 // ══════════════════════════════════════════════════════════════════════
 const Inspector = {
-  detail: null,     // { key, data, error } for the current selection
+  detail: null,     // { ref, data, error } fetched for the current selection
   seq: 0,
   timer: null,
   actions: [],
 
-  key() { return S.selection ? `${S.selection.type}:${S.selection.id}` : null; },
-
   show() {
     $('inspector').hidden = false;
-    if (this.detail?.key !== this.key()) this.detail = null;
+    if (this.detail?.ref !== S.selection) this.detail = null;
     this.render();
     clearTimeout(this.timer);
     this.fetch();
@@ -1216,69 +1116,57 @@ const Inspector = {
 
   // Does this WS event change what the inspector shows?
   relevant(ev) {
-    const sel = S.selection;
-    if (!sel) return false;
+    if (!S.selection) return false;
     if (ev.category === 'op') return ev.data?.result !== undefined && ev.data?.result !== null;
+    const [kind, id] = parseRef(S.selection);
     const svc = splitRef(ev.entity || '')[0];
-    if (sel.type === 'target') {
-      const tgt = tgtByName(sel.id);
-      if (ev.category === 'target') return ev.entity === sel.id || (tgt?.depends_on || []).includes(ev.entity);
+    if (kind === 'tgt') {
+      const tgt = tgtByName(id);
+      if (ev.category === 'target') return ev.entity === id || (tgt?.depends_on || []).includes(ev.entity);
       return (tgt?.probes || []).some(p => splitRef(p)[0] === svc);
     }
-    return svc === splitRef(sel.id)[0];
+    return svc === splitRef(id)[0];
   },
 
   async fetch() {
-    const sel = S.selection;
-    if (!sel) return;
-    const key = this.key();
+    const ref = S.selection;
+    if (!ref) return;
     const seq = ++this.seq;
-    const url = sel.type === 'target'
-      ? `/api/target/${encodeURIComponent(sel.id)}`
-      : `/api/service/${encodeURIComponent(sel.type === 'probe' ? splitRef(sel.id)[0] : sel.id)}`;
-    let data = null, error = null;
-    try {
-      const resp = await fetch(url);
-      if (resp.ok) data = await resp.json();
-      else {
-        let body = null;
-        try { body = await resp.json(); } catch { /* bare status */ }
-        error = body?.error || (resp.status === 404 ? 'not found on the server' : `HTTP ${resp.status}`);
-      }
-    } catch {
-      error = 'gantry is unreachable';
-    }
-    if (seq !== this.seq || key !== this.key()) return;
-    this.detail = { key, data, error };
+    const [kind, id] = parseRef(ref);
+    const url = kind === 'tgt'
+      ? `/api/target/${encodeURIComponent(id)}`
+      : `/api/service/${encodeURIComponent(splitRef(id)[0])}`;
+    const { body, error } = await request(url);
+    if (seq !== this.seq || ref !== S.selection) return;
+    this.detail = { ref, data: error ? null : body, error };
     this.render();
   },
 
   render() {
-    const sel = S.selection;
-    if (!sel) return;
+    if (!S.selection) return;
     const body = $('insp-body');
     const focused = body.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
-    const d = this.detail?.key === this.key() ? this.detail : null;
-    const kind = { service: 'service', probe: 'probe', target: 'target' }[sel.type];
-    $('insp-title').textContent = sel.id;
-    $('insp-kind').textContent = kind;
+    const d = this.detail?.ref === S.selection ? this.detail : null;
+    const [kind, id] = parseRef(S.selection);
+    $('insp-title').textContent = id;
+    $('insp-kind').textContent = KIND_WORD[kind];
 
     let html;
-    if (sel.type === 'service') html = this.serviceHtml(sel.id, d?.data);
-    else if (sel.type === 'probe') html = this.probeHtml(sel.id, d?.data);
-    else html = this.targetHtml(sel.id, d?.data);
+    if (kind === 'svc') html = this.serviceHtml(id, d?.data);
+    else if (kind === 'probe') html = this.probeHtml(id, d?.data);
+    else html = this.targetHtml(id, d?.data);
     if (!d) html += '<p class="insp-note">Loading details…</p>';
     else if (d.error) html += `<p class="insp-note error">Could not load details: ${escHtml(d.error)}</p>`;
     body.innerHTML = html;
+    $('insp-mark').dataset.ref = S.selection;
     Op.syncBusy();
-    updateView();
+    syncDomMarks($('inspector'));
     if (focused) body.querySelector(`[data-fk="${CSS.escape(focused)}"]`)?.focus();
   },
 
   stateHtml(st, reasons) {
     const list = (reasons || []).filter(Boolean);
-    const word = `<span class="word">${escHtml(STATE_WORD[st] || st)}</span>`;
-    let text = word;
+    let text = `<span class="word">${escHtml(STATE_WORD[st] || st)}</span>`;
     if (list.length === 1) text += `: ${escHtml(list[0])}`;
     else if (list.length > 1) text += `<ul>${list.map(r => `<li>${escHtml(r)}</li>`).join('')}</ul>`;
     return `<div class="insp-state st-${markKind(st)}">${text}</div>`;
@@ -1292,13 +1180,9 @@ const Inspector = {
   },
 
   chip(ref, label) {
-    const i = ref.indexOf(':');
-    return `<button type="button" class="chip" data-goto="${escHtml(ref)}" data-fk="goto:${escHtml(ref)}">${markHtml(refState(ref), ref)}${escHtml(label ?? ref.slice(i + 1))}</button>`;
+    return `<button type="button" class="chip" data-goto="${escHtml(ref)}" data-fk="goto:${escHtml(ref)}">${markHtml(refState(ref), ref)}${escHtml(label ?? parseRef(ref)[1])}</button>`;
   },
-  probeChip(ref) {
-    const [s, p] = splitRef(ref);
-    return p === 'ready' ? this.chip(`svc:${s}`, ref) : this.chip(`probe:${ref}`);
-  },
+  probeChip(ref) { return this.chip(probeItem(ref), ref); },
   chips(html) { return html.length ? `<div class="chips">${html.join('')}</div>` : '<span class="none">none</span>'; },
   kv(rows) {
     return `<dl class="kv">${rows.filter(Boolean).map(([k, v]) => `<dt>${escHtml(k)}</dt><dd>${v}</dd>`).join('')}</dl>`;
@@ -1320,7 +1204,7 @@ const Inspector = {
     return [...out];
   },
   targetsUsing(svcName) {
-    return S.graph.targets.filter(t => t._direct.some(r => splitRef(r)[0] === svcName)).map(t => t.name);
+    return S.graph.targets.filter(t => t.direct_probes.some(r => splitRef(r)[0] === svcName)).map(t => t.name);
   },
 
   serviceHtml(name, d) {
@@ -1380,7 +1264,7 @@ const Inspector = {
       }
     }
     const starts = S.graph.services.filter(s => s.start_after.includes(ref)).map(s => s.name);
-    const targets = S.graph.targets.filter(t => t._direct.includes(ref)).map(t => t.name);
+    const targets = S.graph.targets.filter(t => t.direct_probes.includes(ref)).map(t => t.name);
     html += this.kv([
       ['Service', this.chip(`svc:${svcName}`)],
       ['Type', escHtml(pd?.probe_type || probe.probe_type || 'unknown')],
@@ -1407,7 +1291,7 @@ const Inspector = {
     html += this.actionsHtml(Actions.target(name));
     html += this.kv([
       ['Depends on', this.chips((tgt?.depends_on || []).map(t => this.chip(`tgt:${t}`)))],
-      ['Probes', this.chips((tgt?._direct || []).map(r => this.probeChip(r)))],
+      ['Probes', this.chips((tgt?.direct_probes || []).map(r => this.probeChip(r)))],
     ]);
     // Services the target needs, in graph order; the server adds their reasons.
     const needed = new Set((tgt?.probes || []).map(p => splitRef(p)[0]));
@@ -1424,12 +1308,7 @@ const Inspector = {
       const act = e.target.closest('[data-action]');
       if (act) { this.actions[Number(act.dataset.action)]?.run(); return; }
       const go = e.target.closest('[data-goto]');
-      if (!go) return;
-      const ref = go.dataset.goto, i = ref.indexOf(':');
-      const kind = ref.slice(0, i), id = ref.slice(i + 1);
-      if (kind === 'svc') Interaction.selectService(id);
-      else if (kind === 'tgt') Interaction.selectTarget(id);
-      else Interaction.selectProbe(id);
+      if (go) Interaction.select(go.dataset.goto);
     });
     $('insp-close').addEventListener('click', () => Interaction.clearSelection());
     $('insp-collapse').addEventListener('click', () => {
@@ -1443,72 +1322,63 @@ const Inspector = {
 // ══════════════════════════════════════════════════════════════════════
 // OPERATION INDICATOR AND BUSY STATE
 // ══════════════════════════════════════════════════════════════════════
+// The header shows this page's request until its response arrives, else
+// the operation the server reports running, else the last result. Each
+// input below sets one of these and calls render(), which derives the rest.
 const Op = {
-  current: null,   // { label, since, local } — local: started by this page
-  last: null,      // { label, result, ms }
-  server: null,    // { label, since } — the server's operation, per the event stream
+  request: null,   // { label, since }: this page's request awaiting its response
+  server: null,    // { label, since }: the server's running operation, per the event stream
+  last: null,      // { label, result, ms }: result null when the outcome was not seen
   tickTimer: null,
 
-  set(label, local, since) {
-    this.current = { label, since: since ?? Date.now(), local };
-    this.render();
-    this.syncBusy();
-    clearInterval(this.tickTimer);
-    this.tickTimer = setInterval(() => this.renderTime(), 1000);
-  },
+  current() { return this.request || this.server; },
 
-  finish(label, result, ms) {
-    this.current = null;
-    clearInterval(this.tickTimer);
-    this.last = { label, result, ms };
+  // A snapshot names the operation running at the end of its history; its
+  // completion arrives as a later event. When it names none, an operation
+  // shown as running ended while this page was not listening.
+  fromSnapshot(label, since) {
+    if (!label && this.server) this.last = { label: this.server.label, result: null, ms: null };
+    this.server = label ? { label, since: since ?? Date.now() } : null;
     this.render();
-    this.syncBusy();
-  },
-
-  // From a snapshot: the operation running at the end of its events. Every
-  // operation reports its completion as a later op event; a lagging or
-  // reconnecting client receives a fresh snapshot instead.
-  fromServer(currentOp, since) {
-    this.server = currentOp ? { label: currentOp, since: since ?? Date.now() } : null;
-    if (this.current?.local) return;
-    if (currentOp) {
-      if (this.current?.label !== currentOp) this.set(currentOp, false, since);
-    } else if (this.current) {
-      this.finish(this.current.label, null, null);
-    }
   },
 
   onEvent(ev) {
     const d = ev.data || {};
     const label = [d.op, d.scope].filter(Boolean).join(' ');
-    const running = d.result === undefined || d.result === null;
-    this.server = running ? { label, since: ev.ts ?? Date.now() } : null;
-    if (this.current?.local) return;   // this page reports its own request
-    if (running) this.set(label, false, ev.ts);
-    else this.finish(label, d.result, d.duration_ms);
+    if (d.result === undefined || d.result === null) {
+      this.server = { label, since: ev.ts ?? Date.now() };
+    } else {
+      this.server = null;
+      this.last = { label, result: d.result, ms: d.duration_ms };
+    }
+    this.render();
   },
 
-  // The server refused this page's request: drop its optimistic state and
-  // show what the event stream says is running, which may already be nothing.
-  refused(label) {
-    if (!(this.current?.local && this.current.label === label)) return;
-    this.current = null;
-    if (this.server) {
-      this.set(this.server.label, false, this.server.since);
-    } else {
-      clearInterval(this.tickTimer);
-      this.render();
-      this.syncBusy();
+  requested(label) {
+    this.request = { label, since: Date.now() };
+    this.render();
+  },
+
+  // This page's request was answered with `res`, or refused (null) because
+  // another operation holds the server; the event stream says which. A
+  // response also ends that operation should its completion event lag.
+  answered(label, res) {
+    this.request = null;
+    if (res) {
+      this.last = { label, result: res.result, ms: res.duration_ms };
+      if (this.server?.label === label) this.server = null;
     }
+    this.render();
   },
 
   render() {
     const el = $('op-status');
     const text = $('op-text'), icon = el.querySelector('.op-icon');
-    if (this.current) {
+    const cur = this.current();
+    if (cur) {
       el.className = 'running';
       icon.textContent = '';
-      text.textContent = `Running ${this.current.label}`;
+      text.textContent = `Running ${cur.label}`;
     } else if (this.last) {
       const { label, result, ms } = this.last;
       const ok = result === 'ok';
@@ -1523,25 +1393,27 @@ const Op = {
       text.textContent = 'No operation running';
     }
     el.title = text.textContent;
+    if (cur && !this.tickTimer) this.tickTimer = setInterval(() => this.renderTime(), 1000);
+    if (!cur && this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
     this.renderTime();
+    this.syncBusy();
   },
 
   renderTime() {
-    const t = $('op-time');
-    t.textContent = this.current ? `${Math.floor((Date.now() - this.current.since) / 1000)}s` : '';
+    const cur = this.current();
+    $('op-time').textContent = cur ? `${Math.floor((Date.now() - cur.since) / 1000)}s` : '';
   },
 
-  flash() {
-    const el = $('op-status');
-    el.classList.remove('flash');
-    void el.offsetWidth;
-    el.classList.add('flash');
-  },
+  flash() { replayAnimation($('op-status'), 'flash'); },
 
+  // Disable the action buttons on the page while an operation runs.
   syncBusy() {
-    const busy = !!this.current;
+    const cur = this.current(), busy = !!cur;
     document.body.classList.toggle('busy', busy);
-    const why = busy ? `Wait: ${this.current.label} is running` : '';
+    const why = busy ? `Wait: ${cur.label} is running` : '';
     document.querySelectorAll('#insp-body [data-action], #context-menu [data-action]').forEach(b => {
       b.disabled = busy;
       b.title = why;
@@ -1559,8 +1431,12 @@ const ContextMenu = {
   opener: null,
   items: [],
 
-  showService(e, name, opener) { this.show(e, `service ${name}`, Actions.service(name), opener); },
-  showTarget(e, name, opener) { this.show(e, `target ${name}`, Actions.target(name), opener); },
+  // The actions for an item: a target's, or those of the service an item belongs to.
+  showFor(e, ref, opener) {
+    const [kind, id] = parseRef(ref);
+    if (kind === 'tgt') this.show(e, `target ${id}`, Actions.target(id), opener);
+    else this.show(e, `service ${splitRef(id)[0]}`, Actions.service(splitRef(id)[0]), opener);
+  },
 
   show(e, title, items, opener) {
     this.opener = opener || document.activeElement;
@@ -1627,43 +1503,31 @@ const ContextMenu = {
 };
 
 // ══════════════════════════════════════════════════════════════════════
-// API & TOAST
+// OPERATION REQUESTS & TOAST
 // ══════════════════════════════════════════════════════════════════════
+// Request timeouts in seconds; stop uses the server's default.
+const OP_TIMEOUT = { start: 120, restart: 120, converge: 120, reprobe: 60 };
+
 const API = {
-  async post(path, params = {}) {
-    const query = params.timeout ? `${path.includes('?') ? '&' : '?'}timeout=${params.timeout}` : '';
-    let resp;
-    try {
-      resp = await fetch(`/api${path}${query}`, { method: 'POST' });
-    } catch {
-      return { result: 'error', error: 'gantry is unreachable' };
-    }
-    let body = null;
-    try { body = await resp.json(); } catch { /* not JSON */ }
-    if (resp.ok) return body || { result: 'error', error: 'empty response' };
-    return { ...(body || {}), result: body?.result || 'error', error: body?.error || `HTTP ${resp.status}`, status: resp.status };
-  },
+  // Run an operation on a service or target, or with no kind on all ('reprobe all').
+  async run(op, kind, name) {
+    const label = `${op} ${name}`;
+    const path = kind ? `/api/${op}/${kind}/${encodeURIComponent(name)}` : `/api/${op}/${name}`;
+    const query = OP_TIMEOUT[op] ? `?timeout=${OP_TIMEOUT[op]}` : '';
+    Op.requested(label);
+    const { status, body, error } = await request(path + query, { method: 'POST' });
 
-  async run(op, entity, path, params) {
-    const label = `${op} ${entity}`;
-    const prev = Op.current;
-    if (!prev) Op.set(label, true);
-    const res = await this.post(path, params);
-
-    if (res.status === 409) {
+    if (status === 409) {
       // Another operation holds the server. Say what to do; the indicator
       // follows the event stream, which reports when that operation ends.
-      const other = /operation in progress: (.+)$/.exec(res.error || '')?.[1] || 'another operation';
-      Op.refused(label);
+      const other = /operation in progress: (.+)$/.exec(error)?.[1] || 'another operation';
+      Op.answered(label, null);
       Op.flash();
       Toast.show(`Not started: ${label}. Gantry is busy with ${other}; try again when it finishes.`, 'fail');
-      return res;
+      return;
     }
-    if (Op.current?.local && Op.current.label === label) {
-      Op.finish(label, res.result, res.duration_ms);
-      // Another client's operation may have started before this response came.
-      if (Op.server && Op.server.label !== label) Op.set(Op.server.label, false, Op.server.since);
-    }
+    const res = error ? { ...body, result: body?.result || 'error', error } : body;
+    Op.answered(label, res);
     if (res.result === 'ok') {
       Toast.show(`${label}: ok${res.duration_ms ? ` in ${fmtMs(res.duration_ms)}` : ''}`, 'ok');
     } else {
@@ -1671,16 +1535,7 @@ const API = {
       Toast.show(`${label} ${res.result || 'failed'}: ${res.error || 'see the event list'}.${ng}`, 'fail');
     }
     Inspector.schedule();
-    return res;
   },
-
-  startService(n)   { return this.run('start', n, `/start/service/${encodeURIComponent(n)}`, { timeout: 120 }); },
-  stopService(n)    { return this.run('stop', n, `/stop/service/${encodeURIComponent(n)}`, {}); },
-  restartService(n) { return this.run('restart', n, `/restart/service/${encodeURIComponent(n)}`, { timeout: 120 }); },
-  reprobeService(n) { return this.run('reprobe', n, `/reprobe/service/${encodeURIComponent(n)}`, { timeout: 60 }); },
-  convergeTarget(n) { return this.run('converge', n, `/converge/target/${encodeURIComponent(n)}`, { timeout: 120 }); },
-  reprobeTarget(n)  { return this.run('reprobe', n, `/reprobe/target/${encodeURIComponent(n)}`, { timeout: 60 }); },
-  reprobeAll()      { return this.run('reprobe', 'all', '/reprobe/all', { timeout: 60 }); },
 };
 
 const Toast = {
@@ -1704,7 +1559,7 @@ const Toast = {
 // WEBSOCKET
 // ══════════════════════════════════════════════════════════════════════
 const WS = {
-  ws: null,
+  retryDelay: 1000,
 
   status(cls, text) {
     const el = $('ws-status');
@@ -1714,15 +1569,12 @@ const WS = {
   },
 
   connect() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.ws = new WebSocket(`${proto}//${location.host}/api/ws`);
-
-    this.ws.onopen = () => {
-      S.wsRetryDelay = 1000;
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/ws`);
+    ws.onopen = () => {
+      this.retryDelay = 1000;
       this.status('connected', 'connected');
     };
-
-    this.ws.onmessage = (e) => {
+    ws.onmessage = (e) => {
       let msg;
       try {
         msg = JSON.parse(e.data);
@@ -1730,89 +1582,74 @@ const WS = {
         console.error('WS parse error:', err);
         return;
       }
-      if (msg.type === 'snapshot') {
-        applySnapshot(msg);
-        if (Array.isArray(msg.events)) Events.replace(msg.events);
-        Op.fromServer(msg.current_op ?? null, msg.current_op_since ?? undefined);
-        updateView();
-        Inspector.schedule();
-      } else {
-        applyEvent(msg);
-        if (msg.category === 'op') Op.onEvent(msg);
-        updateView();
-        Events.append(msg);
-        if (Inspector.relevant(msg)) Inspector.schedule();
-      }
+      if (msg.type === 'snapshot') onSnapshot(msg);
+      else onEvent(msg);
     };
-
-    this.ws.onclose = () => {
-      this.status('disconnected', `reconnecting in ${Math.round(S.wsRetryDelay / 1000)}s`);
-      setTimeout(() => this.connect(), S.wsRetryDelay);
-      S.wsRetryDelay = Math.min(S.wsRetryDelay * 2, 30000);
+    ws.onclose = () => {
+      this.status('disconnected', `reconnecting in ${Math.round(this.retryDelay / 1000)}s`);
+      setTimeout(() => this.connect(), this.retryDelay);
+      this.retryDelay = Math.min(this.retryDelay * 2, 30000);
     };
-
-    this.ws.onerror = () => { this.ws.close(); };
   },
 };
+
+// The first message, and the next one after this client falls behind, is a
+// snapshot: it replaces the state, the event history and the running operation.
+function onSnapshot(msg) {
+  applySnapshot(msg);
+  Events.replace(msg.events || []);
+  Op.fromSnapshot(msg.current_op, msg.current_op_since);
+  updateView();
+  Inspector.schedule();
+}
+
+// Every other message is one event, continuing where the history ends.
+function onEvent(ev) {
+  applyEvent(ev);
+  if (ev.category === 'op') Op.onEvent(ev);
+  updateView();
+  Events.append(ev);
+  if (Inspector.relevant(ev)) Inspector.schedule();
+}
 
 // ══════════════════════════════════════════════════════════════════════
 // PANEL WIRING AND KEYBOARD
 // ══════════════════════════════════════════════════════════════════════
-function togglePanel(side) {
-  const app = $('app');
-  const collapsed = app.classList.toggle(`${side}-collapsed`);
-  $(`${side}-collapse`).setAttribute('aria-expanded', String(!collapsed));
+function initPanels() {
+  const toggle = (side) => {
+    const collapsed = $('app').classList.toggle(`${side}-collapsed`);
+    $(`${side}-collapse`).setAttribute('aria-expanded', String(!collapsed));
+  };
+  for (const side of ['left', 'right']) {
+    $(`${side}-collapse`).addEventListener('click', () => toggle(side));
+    $(`${side}-close`).addEventListener('click', () => toggle(side));
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (ContextMenu.isOpen()) {
+      if (e.key === 'Escape') ContextMenu.hide(true);
+      return;
+    }
+    const t = e.target;
+    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) {
+      if (e.key === 'Escape') t.blur();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape') Interaction.clearSelection();
+    else if (e.key === 'f' || e.key === 'F') Zoom.fit();
+    else if (e.key === '+' || e.key === '=') Zoom.by(ZOOM_STEP);
+    else if (e.key === '-' || e.key === '_') Zoom.by(1 / ZOOM_STEP);
+    else return;
+    e.preventDefault();
+  });
 }
-$('left-collapse').addEventListener('click', () => togglePanel('left'));
-$('left-close').addEventListener('click', () => togglePanel('left'));
-$('right-collapse').addEventListener('click', () => togglePanel('right'));
-$('right-close').addEventListener('click', () => togglePanel('right'));
-
-$('event-verbose').addEventListener('change', () => Events.applyFilterAll());
-$('event-search').addEventListener('input', () => Events.applyFilterAll());
-$('event-clear').addEventListener('click', () => {
-  $('event-list').replaceChildren();
-  S.events = [];
-  $('new-events-btn').hidden = true;
-});
-$('event-list').addEventListener('scroll', () => {
-  const list = $('event-list');
-  const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 10;
-  S.autoScroll = atBottom;
-  if (atBottom) $('new-events-btn').hidden = true;
-});
-$('new-events-btn').addEventListener('click', () => {
-  const list = $('event-list');
-  list.scrollTop = list.scrollHeight;
-  S.autoScroll = true;
-  $('new-events-btn').hidden = true;
-});
-
-document.addEventListener('keydown', (e) => {
-  if (ContextMenu.isOpen()) {
-    if (e.key === 'Escape') ContextMenu.hide(true);
-    return;
-  }
-  const t = e.target;
-  if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) {
-    if (e.key === 'Escape') t.blur();
-    return;
-  }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === 'Escape') Interaction.clearSelection();
-  else if (e.key === 'f' || e.key === 'F') Zoom.fit();
-  else if (e.key === '+' || e.key === '=') Zoom.by(ZOOM_STEP);
-  else if (e.key === '-' || e.key === '_') Zoom.by(1 / ZOOM_STEP);
-  else return;
-  e.preventDefault();
-});
 
 // ══════════════════════════════════════════════════════════════════════
 // INIT
 // ══════════════════════════════════════════════════════════════════════
-async function loadELK() {
+function loadELK() {
   return new Promise((resolve, reject) => {
-    if (typeof ELK !== 'undefined') { resolve(); return; }
     const s = document.createElement('script');
     s.src = '/ui/elk.bundled.js';
     s.onload = resolve;
@@ -1822,7 +1659,10 @@ async function loadELK() {
 }
 
 async function init() {
+  initPanels();
   Zoom.init();
+  Tree.init();
+  Events.init();
   ContextMenu.init();
   Inspector.init();
   Op.render();
@@ -1830,12 +1670,8 @@ async function init() {
 
   try {
     await loadELK();
-    const resp = await fetch('/api/graph');
-    if (!resp.ok) throw new Error(`GET /api/graph returned HTTP ${resp.status}`);
-    const graph = await resp.json();
-    const tgtMap = {};
-    for (const t of graph.targets) tgtMap[t.name] = t;
-    for (const t of graph.targets) t._direct = directProbesOf(t, tgtMap);
+    const { body: graph, error } = await request('/api/graph');
+    if (error) throw new Error(`GET /api/graph: ${error}`);
     S.graph = graph;
     initState(graph);
 

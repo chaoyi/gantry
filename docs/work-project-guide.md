@@ -223,19 +223,17 @@ export COMPOSE_FILE="$PWD/gantry/output/integration/docker-compose.yml"
 export GANTRY_URL=http://localhost:9090
 docker/build.sh worker
 docker compose up --no-start --no-deps worker
-curl -fsS -X POST "$GANTRY_URL/api/converge/target/backend?timeout=60" \
-  | jq -er 'if .result == "ok" then .result else error(tojson) end'
-"$GANTRY_TEST" backend --timeout 90 -- python3 tests/smoke.py
+"$GANTRY_TEST" backend --converge --timeout 90 -- python3 tests/smoke.py
 ```
 
-The runner checks the target's required containers and health probes, then starts the command. It follows configured log failures, samples required processes and TCP ports once per second, and checks again at finish. Keep assertions about HTTP responses, database writes or returned values in the test command.
+With `--converge` the runner first converges `backend`, which starts the recreated worker and checks its readiness afresh. It then checks the target's required containers and health probes and starts the command. It follows configured log failures, samples required processes and TCP ports once per second, and checks again at finish. Keep assertions about HTTP responses, database writes or returned values in the test command.
 
-For a job submitted asynchronously, converge `backend` as above and watch `worker-job`. The setup's `worker.ready` checks the listener. Marking `worker.job` with `readiness: false` lets the service report ready before the first job. The `worker-job` target selects the marker explicitly. This example assumes the worker writes `job completed [job=ID]` or `job failed [job=ID] ...` to its container log.
+For a job submitted asynchronously, converge `backend` and watch `worker-job`. The setup's `worker.ready` checks the listener. Marking `worker.job` with `readiness: false` lets the service report ready before the first job. The `worker-job` target selects the marker explicitly. This example assumes the worker writes `job completed [job=ID]` or `job failed [job=ID] ...` to its container log.
 
 ```bash
 job_id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-"$GANTRY_TEST" worker-job --timeout 90 --expect worker.job --contains "[job=$job_id]" \
-  -- ./tests/submit-job "$job_id"
+"$GANTRY_TEST" worker-job --converge backend --timeout 90 \
+  --expect worker.job --contains "[job=$job_id]" -- ./tests/submit-job "$job_id"
 ```
 
 The submitter runs after the watch arms. An earlier completion and another job's marker cannot satisfy this request. If the matching event arrives first, observation continues until the test command exits. If the submitter exits first, the runner waits for the event within the same deadline. The runner writes a single JSON verdict to stdout and the command's output to stderr.
@@ -517,10 +515,8 @@ integration-test:
     - (cd gantry && gantry-cue setups/integration)
     - export COMPOSE_FILE="$PWD/gantry/output/integration/docker-compose.yml"
     - docker compose up --no-start && docker compose start gantry
-    - curl -fsS --retry 5 --retry-connrefused http://localhost:9090/api >/dev/null
-    - curl -fsS -X POST 'http://localhost:9090/api/converge/target/backend?timeout=120' | jq -er 'if .result == "ok" then .result else error(tojson) end'
     - >
-      "$GANTRY_TEST" backend --timeout 120 -- python3 tests/regression.py
+      "$GANTRY_TEST" backend --converge --timeout 120 -- python3 tests/regression.py
 ```
 
 ## CLAUDE.md Template
@@ -546,9 +542,7 @@ Monorepo with N services. Uses gantry for service orchestration and testing.
 
 ## Test
 ```bash
-curl -fsS -X POST 'http://localhost:9090/api/converge/target/backend?timeout=60' \
-  | jq -er 'if .result == "ok" then .result else error(tojson) end' &&
-  "$GANTRY_TEST" backend -- python3 tests/smoke.py
+"$GANTRY_TEST" backend --converge -- python3 tests/smoke.py
 ```
 - API docs: `GET http://localhost:9090/api`
 - Live UI: http://localhost:9090

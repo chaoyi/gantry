@@ -20,8 +20,8 @@ use apply::apply_probe_result;
 pub use apply::{activate_target_transitive, mark_all_probes_red, propagate_all_pending};
 use emit::target_states_locked;
 pub use emit::{emit_propagated_changes, emit_svc_display_states, emit_target_states};
-pub use lock::{OpGuard, OpLock};
-pub use reasons::{compute_svc_detail, compute_svc_reason, compute_target_reasons, target_reason};
+pub use lock::OpLock;
+pub use reasons::{compute_svc_detail, compute_svc_reason, compute_target_reasons};
 pub use response::{OpActions, OpResponse, ProbeStatus, TargetStatus};
 
 use crate::api::AppState;

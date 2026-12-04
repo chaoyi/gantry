@@ -40,13 +40,7 @@ pub(super) async fn stop_service(state: &AppState, name: &str) -> Result<OpRespo
                 let svc = &services[&pr.service];
                 let probe = &svc.probes[&pr.probe];
                 let display = ProbeDisplayState::from_probe(probe, svc.state).as_str();
-                queue.extend(
-                    state
-                        .graph
-                        .reverse_depends_on(&pr.to_string())
-                        .iter()
-                        .filter_map(|p| ProbeRef::parse(p)),
-                );
+                queue.extend(state.graph.dependents(&pr).cloned());
                 before.insert(pr, (display, probe.state.reason()));
             }
         }
@@ -72,17 +66,7 @@ pub(super) async fn stop_service(state: &AppState, name: &str) -> Result<OpRespo
             let display = ProbeDisplayState::from_probe(probe, svc.state).as_str();
             let reason = probe.state.reason();
             if pr.service == name || display != prev || reason != old_reason {
-                probes.insert(
-                    pr.to_string(),
-                    ProbeStatus {
-                        state: display.into(),
-                        prev: prev.into(),
-                        reason,
-                        probe_ms: None,
-                        error: None,
-                        logs: None,
-                    },
-                );
+                probes.insert(pr.to_string(), ProbeStatus::new(display, prev, reason));
             }
         }
     }

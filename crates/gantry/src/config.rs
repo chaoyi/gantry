@@ -80,6 +80,12 @@ where
 {
     let services = IndexMap::<String, ServiceConfig>::deserialize(deserializer)?;
     for (service, config) in &services {
+        // A probe reference `service.probe` splits at the first period.
+        if service.contains('.') {
+            return Err(serde::de::Error::custom(format!(
+                "service '{service}': a service name cannot contain '.'"
+            )));
+        }
         for (probe, entry) in &config.probes {
             if probe == "ready" && !entry.readiness {
                 return Err(serde::de::Error::custom(format!(
@@ -191,31 +197,22 @@ where
 
 pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     let s = s.trim();
-    if let Some(ms) = s.strip_suffix("ms") {
-        let n: u64 = ms
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid duration: {e}"))?;
-        Ok(Duration::from_millis(n))
+    let (number, scale): (_, fn(u64) -> Option<Duration>) = if let Some(ms) = s.strip_suffix("ms") {
+        (ms, |n| Some(Duration::from_millis(n)))
     } else if let Some(secs) = s.strip_suffix('s') {
-        let n: u64 = secs
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid duration: {e}"))?;
-        Ok(Duration::from_secs(n))
+        (secs, |n| Some(Duration::from_secs(n)))
     } else if let Some(mins) = s.strip_suffix('m') {
-        let n: u64 = mins
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid duration: {e}"))?;
-        n.checked_mul(60)
-            .map(Duration::from_secs)
-            .ok_or_else(|| format!("duration is too large: {s}"))
+        (mins, |n| n.checked_mul(60).map(Duration::from_secs))
     } else {
-        Err(format!(
+        return Err(format!(
             "invalid duration format: {s} (expected e.g. 100ms, 10s, 2m)"
-        ))
-    }
+        ));
+    };
+    let n: u64 = number
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid duration: {e}"))?;
+    scale(n).ok_or_else(|| format!("duration is too large: {s}"))
 }
 
 impl ProbeConfig {
@@ -524,6 +521,17 @@ targets: {scenario: {probes: [worker.job, observer.message]}}
         assert_eq!(
             config.targets["scenario"].probes,
             ["worker.job", "observer.message"]
+        );
+    }
+
+    #[test]
+    fn a_service_name_cannot_contain_the_reference_separator() {
+        // Accepted, `web.v2.port` would name probe `v2.port` of service `web`.
+        let yaml = "services: {web.v2: {container: web, probes: {port: {probe: {type: tcp, port: 80}}}}}\ntargets: {}";
+        let error = GantryConfig::parse(yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("service 'web.v2': a service name cannot contain '.'"),
+            "{error}"
         );
     }
 

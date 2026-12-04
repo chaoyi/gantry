@@ -83,12 +83,7 @@ impl Request<'_> {
                 Service::Unavailable(reason)
             }
             Ok((_, _, generation)) if self.may_start(&name) => {
-                let gates = self.state.config.services[&name]
-                    .start_after
-                    .iter()
-                    .map(|key| ProbeRef::parse(key).unwrap())
-                    .collect();
-                self.add_checks(gates);
+                self.add_checks(self.start_gates(&name));
                 Service::WaitingToStart {
                     generation,
                     container_id: container_id.unwrap().into(),

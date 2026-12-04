@@ -61,6 +61,25 @@ pub struct ProbeStatus {
     pub logs: Option<Vec<String>>,
 }
 
+impl ProbeStatus {
+    /// A state change without evidence from a check.
+    pub fn new(state: &str, prev: &str, reason: Option<String>) -> Self {
+        Self {
+            state: state.into(),
+            prev: prev.into(),
+            reason,
+            probe_ms: None,
+            error: None,
+            logs: None,
+        }
+    }
+
+    /// Report a later state, dropping the evidence of the check it replaces.
+    pub fn supersede(&mut self, state: &str, reason: Option<String>) {
+        *self = Self::new(state, &self.prev, reason);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetStatus {
     pub state: String,

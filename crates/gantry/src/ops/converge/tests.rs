@@ -71,10 +71,8 @@ fn observe_stopped(request: &mut Request<'_>, name: &str) {
     );
 }
 
-fn pass(generation: u64) -> ProbeOutcome {
-    let mut result = ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 1 });
-    result.generation = generation;
-    result
+fn pass() -> Result<ProbeOutcome> {
+    Ok(ProbeOutcome::immediate(ProbeResult::Ok { duration_ms: 1 }))
 }
 
 #[tokio::test]
@@ -148,7 +146,7 @@ async fn start_uses_the_required_fresh_gate_while_an_independent_check_is_pendin
     assert!(matches!(request.checks[&slow], Check::Checking(3)));
 
     request
-        .complete(Completion::Checked(gate.clone(), Ok(pass(3))), &mut tasks)
+        .complete(Completion::Checked(gate.clone(), 3, pass()), &mut tasks)
         .await
         .unwrap();
     request.dispatch(&mut tasks).await;
@@ -181,7 +179,7 @@ async fn successful_scoped_refresh_preserves_health_of_an_overlapping_target() {
             .is_green()
     );
     request
-        .complete(Completion::Checked(gate, Ok(pass(3))), &mut tasks)
+        .complete(Completion::Checked(gate, 3, pass()), &mut tasks)
         .await
         .unwrap();
     assert!(
@@ -201,13 +199,12 @@ async fn definitive_failure_finishes_despite_an_independent_running_check() {
     let mut tasks = Tasks::new();
     request.dispatch(&mut tasks).await;
     let gate = ProbeRef::new("db", "gate");
-    let mut failure = ProbeOutcome::immediate(ProbeResult::Failed {
+    let failure = ProbeOutcome::immediate(ProbeResult::Failed {
         error: "upstream refused connection".into(),
         duration_ms: 1,
     });
-    failure.generation = 3;
     let error = request
-        .complete(Completion::Checked(gate, Ok(failure)), &mut tasks)
+        .complete(Completion::Checked(gate, 3, Ok(failure)), &mut tasks)
         .await
         .unwrap_err();
     assert!(error.contains("db.gate") && error.contains("upstream refused connection"));
@@ -252,7 +249,7 @@ async fn consumed_gate_can_exit_while_consumer_warms() {
     let mut tasks = Tasks::new();
     request.dispatch(&mut tasks).await;
     request
-        .complete(Completion::Checked(gate.clone(), Ok(pass(3))), &mut tasks)
+        .complete(Completion::Checked(gate.clone(), 3, pass()), &mut tasks)
         .await
         .unwrap();
     request.dispatch(&mut tasks).await;
@@ -311,7 +308,7 @@ async fn failed_postcheck_inspection_clears_active_check() {
     request.dispatch(&mut tasks).await;
     request
         .complete(
-            Completion::Checked(gate, Err(GantryError::Docker("offline".into()))),
+            Completion::Checked(gate, 3, Err(GantryError::Docker("offline".into()))),
             &mut tasks,
         )
         .await

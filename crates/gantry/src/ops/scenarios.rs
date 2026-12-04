@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::docker::fake::{FakeRuntime, Step};
 use crate::events::Event;
-use crate::model::{ProbeDisplayState, ProbeState, ServiceState};
+use crate::model::{ProbeDisplayState, ProbeState, RuntimeState, ServiceState};
 use crate::ops::converge::converge;
 use crate::ops::reprobe::{reprobe_all, reprobe_service, reprobe_target};
 use crate::ops::restart::restart;
@@ -63,6 +63,17 @@ async fn converged() -> Scenario {
     assert_eq!(response.result, "ok", "{response:?}");
     scenario.events();
     scenario
+}
+
+/// No probe is left shown as probing.
+fn assert_nothing_probing(runtime: &RuntimeState) {
+    for svc in runtime.services.values() {
+        for probe in svc.probes.values() {
+            let display = ProbeDisplayState::from_probe(probe, svc.state);
+            let probing = matches!(display, ProbeDisplayState::Probing);
+            assert!(!probing, "{} is still probing", probe.probe_ref);
+        }
+    }
 }
 
 #[tokio::test]
@@ -162,17 +173,7 @@ async fn an_expired_deadline_fails_the_request_and_leaves_no_probe_probing() {
     assert!(error.contains("timeout checking app.ready"), "{error}");
     assert_eq!(response.probes["app.ready"].state, "red");
     assert!(response.probes.values().all(|p| p.state != "probing"));
-    let runtime = scenario.state.runtime.read().await;
-    for svc in runtime.services.values() {
-        for probe in svc.probes.values() {
-            let display = ProbeDisplayState::from_probe(probe, svc.state);
-            assert!(
-                !matches!(display, ProbeDisplayState::Probing),
-                "{} is still probing",
-                probe.probe_ref
-            );
-        }
-    }
+    assert_nothing_probing(&*scenario.state.runtime.read().await);
 }
 
 #[tokio::test]
@@ -264,13 +265,7 @@ async fn a_client_disconnecting_mid_request_does_not_cancel_the_operation() {
     );
     let runtime = scenario.state.runtime.read().await;
     assert!(matches!(runtime.probe("app.ready"), ProbeState::Green));
-    for svc in runtime.services.values() {
-        for probe in svc.probes.values() {
-            let display = ProbeDisplayState::from_probe(probe, svc.state);
-            let probing = matches!(display, ProbeDisplayState::Probing);
-            assert!(!probing, "{} is still probing", probe.probe_ref);
-        }
-    }
+    assert_nothing_probing(&runtime);
 }
 
 #[tokio::test]
